@@ -1,6 +1,12 @@
 # ReCircles
 
-ReCircles is a native Rust launcher for Wayland. Run `recircles` to open a translucent ring around the pointer. Click a sector to open Files, Applications, Alt-Tab, Wi-Fi, or Bluetooth. [Visit website for more information.](https://recircles.rekosk.dev)
+ReCircles is a native Rust launcher for Wayland. Run `recircles` to open a translucent ring around the pointer. Click a sector to open Files, Applications, the Window Switcher, Wi-Fi, Bluetooth, Clipboard, or Settings. [Visit website for more information.](https://recircles.rekosk.dev)
+
+## Install
+
+Download the [v1.1.0 release](https://github.com/RekoSK/ReCircles/releases/tag/v1.1.0) for the amd64 Debian package or x86-64 tarball. Use a Wayland compositor with layer-shell support.
+
+Run `recircles --run clipboard` to open clipboard history directly. The menu uses `cliphist` and `wl-clipboard`; start `wl-paste --watch cliphist store` once per Wayland session if you don't already have a watcher. Press **F1** in the ring for keyboard shortcuts.
 
 ## Build and run
 
@@ -15,7 +21,7 @@ Cargo installs to `~/.cargo/bin` by default. You can also run the project direct
 
 ## Documentation
 
-Full docs which contain how to create your own themes, how to use the config file or how to create own menus are available [here](docs.rekosk.dev/recircles).
+See the [Linux setup guide](https://docs.rekosk.dev/recircles/getting-started/linux) to get started and the [ReCircles docs](https://docs.rekosk.dev/recircles) for themes, custom menus, and configuration. For the Windows version, visit [ReCircles for Windows](https://github.com/RekoSK/ReCircles-windows).
 
 ## License
 
