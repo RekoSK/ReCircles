@@ -769,7 +769,10 @@ impl Picker {
         self.translucency.set(flags.translucency);
         self.blur_pct.set(flags.blur_pct);
         self.blur_enabled.set(flags.blur_enabled);
-        self.ui_scale.set(flags.ui_scale);
+        if (self.ui_scale.replace(flags.ui_scale) - flags.ui_scale).abs() > 1e-4 {
+            self.icons.borrow_mut().clear();
+            self.clipboard_thumbs.borrow_mut().clear();
+        }
         self.painted_bounds.set(None);
     }
 
@@ -791,7 +794,8 @@ impl Picker {
         if let Some(cached) = self.icons.borrow().get(name) {
             return cached.clone();
         }
-        let size = 48 * self.area.scale_factor();
+        let eff_scale = f64::from(self.area.scale_factor().max(1)) * self.ui_scale.get().max(1.0);
+        let size = (64.0 * eff_scale).ceil() as i32;
         let path = if let Some(rest) = name.strip_prefix("~/") {
             std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(rest))
         } else {
@@ -839,7 +843,8 @@ impl Picker {
         // Mark pending so we spawn only one decode worker per image entry.
         self.clipboard_thumbs.borrow_mut().insert(id.to_owned(), None);
         let id_owned = id.to_owned();
-        let max_px = 64 * self.area.scale_factor().max(1);
+        let eff_scale = f64::from(self.area.scale_factor().max(1)) * self.ui_scale.get().max(1.0);
+        let max_px = (96.0 * eff_scale).ceil() as i32;
         let p = self.clone();
         glib::MainContext::default().spawn_local(async move {
             let decode_id = id_owned.clone();

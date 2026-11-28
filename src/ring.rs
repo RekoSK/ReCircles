@@ -318,6 +318,64 @@ fn surface_device_scale(cr: &Context) -> (f64, f64) {
     )
 }
 
+thread_local! {
+    static RASTER_LOGICAL_SCALE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) struct RasterScaleGuard(Option<f64>);
+
+impl RasterScaleGuard {
+    pub(crate) fn new(logical_scale: f64) -> Self {
+        let valid = logical_scale.is_finite() && logical_scale > 0.0;
+        let prev = RASTER_LOGICAL_SCALE.with(|cell| {
+            let old = cell.get();
+            cell.set(valid.then_some(logical_scale));
+            old
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for RasterScaleGuard {
+    fn drop(&mut self) {
+        RASTER_LOGICAL_SCALE.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Device pixels per user-space unit for rasterizing cached offscreen surfaces.
+/// Uses the scoped settled logical scale when active so animations never thrash
+/// caches while settled frames match the CTM 1:1.
+pub(crate) fn raster_device_scale(cr: &Context) -> (f64, f64) {
+    let (dev_sx, dev_sy) = surface_device_scale(cr);
+    if let Some(s) = RASTER_LOGICAL_SCALE.with(|cell| cell.get()) {
+        return (dev_sx * s, dev_sy * s);
+    }
+    let mat = cr.matrix();
+    let ctm_sx = mat.xx().hypot(mat.yx());
+    let ctm_sy = mat.xy().hypot(mat.yy());
+    let sx = if ctm_sx.is_finite() && ctm_sx > 0.01 {
+        dev_sx * ctm_sx
+    } else {
+        dev_sx
+    };
+    let sy = if ctm_sy.is_finite() && ctm_sy > 0.01 {
+        dev_sy * ctm_sy
+    } else {
+        dev_sy
+    };
+    (sx, sy)
+}
+
+pub(crate) fn configure_crisp_context(cr: &Context) {
+    cr.set_antialias(cairo::Antialias::Best);
+    if let Ok(mut opts) = cairo::FontOptions::new() {
+        opts.set_antialias(cairo::Antialias::Gray);
+        opts.set_hint_style(cairo::HintStyle::Slight);
+        opts.set_hint_metrics(cairo::HintMetrics::On);
+        cr.set_font_options(&opts);
+    }
+}
+
 fn pixbuf_surface(pixbuf: &Pixbuf) -> Result<ImageSurface, cairo::Error> {
     thread_local! {
         static CACHE: RefCell<HashMap<usize, (glib::WeakRef<Pixbuf>, ImageSurface)>> =
@@ -1174,7 +1232,7 @@ pub(crate) fn cached_text_surface(
     if text.is_empty() {
         return Ok(None);
     }
-    let (sx, sy) = surface_device_scale(cr);
+    let (sx, sy) = raster_device_scale(cr);
     let key = TextSurfaceKey {
         text: text.to_owned(),
         size_bits: size.to_bits(),
@@ -1205,6 +1263,7 @@ pub(crate) fn cached_text_surface(
                 None => {
                     let surf = ImageSurface::create(Format::ARgb32, 1, 1)?;
                     let c = Context::new(&surf)?;
+                    configure_crisp_context(&c);
                     *slot = Some(c);
                     slot.as_ref().unwrap()
                 }
@@ -1234,25 +1293,31 @@ pub(crate) fn cached_text_surface(
             }
             let surf = ImageSurface::create(
                 Format::ARgb32,
-                (f64::from(lw) * sx).ceil() as i32,
-                (f64::from(lh) * sy).ceil() as i32,
+                (f64::from(lw) * sx).ceil() as i32 + 1,
+                (f64::from(lh) * sy).ceil() as i32 + 1,
             )?;
             surf.set_device_scale(sx, sy);
+            // Snap the text origin inside the cache surface to an exact device pixel
+            // so glyphs rasterize on the pixel grid at fractional UI scales.
+            let draw_x = (f64::from(-x0) * sx).round() / sx;
+            let draw_y = (f64::from(-y0) * sy).round() / sy;
             {
                 let ctx = Context::new(&surf)?;
+                configure_crisp_context(&ctx);
+                pangocairo::functions::update_layout(&ctx, &layout);
                 if let Some((shadow_rgb, shadow_alpha)) = shadow {
-                    ctx.move_to(f64::from(-x0), f64::from(-y0) + 1.0);
+                    ctx.move_to(draw_x, draw_y + 1.0);
                     color(&ctx, shadow_rgb, shadow_alpha);
                     pangocairo::functions::show_layout(&ctx, &layout);
                 }
-                ctx.move_to(f64::from(-x0), f64::from(-y0));
+                ctx.move_to(draw_x, draw_y);
                 color(&ctx, text_color, 1.0);
                 pangocairo::functions::show_layout(&ctx, &layout);
             }
             Ok(Some(CachedText {
                 surface: surf,
-                origin_x: f64::from(x0),
-                origin_y: f64::from(y0),
+                origin_x: -draw_x,
+                origin_y: -draw_y,
                 logical_w: logical.width(),
                 logical_h: logical.height(),
             }))
@@ -1351,7 +1416,7 @@ fn capsule_cached(
     palette: &Palette,
     alpha: f64,
 ) -> Result<(f64, f64), cairo::Error> {
-    let (sx, sy) = surface_device_scale(cr);
+    let (sx, sy) = raster_device_scale(cr);
     let key = CapsuleKey {
         text: text.to_owned(),
         suggestion: suggestion.map(str::to_owned),
@@ -1402,6 +1467,7 @@ fn capsule_cached(
         surf.set_device_scale(sx, sy);
         let (actual_w, actual_h) = {
             let ctx = Context::new(&surf)?;
+            configure_crisp_context(&ctx);
             ctx.translate(surf_w * 0.5, surf_h * 0.5);
             capsule(&ctx, text, 0.0, max_w, suggestion, material, high_contrast, palette)?
         };
@@ -1504,7 +1570,7 @@ fn draw_ring_material_cached(
     thread_local! {
         static CACHE: RefCell<Option<(RingMaterialKey, ImageSurface)>> = const { RefCell::new(None) };
     }
-    let (sx, sy) = surface_device_scale(cr);
+    let (sx, sy) = raster_device_scale(cr);
     let key = RingMaterialKey {
         material,
         top: rgb_bits(palette.ring_top),
@@ -1527,6 +1593,7 @@ fn draw_ring_material_cached(
         surf.set_device_scale(sx, sy);
         {
             let ctx = Context::new(&surf)?;
+            configure_crisp_context(&ctx);
             ctx.translate(RING_CACHE_HALF, RING_CACHE_HALF);
             ring_material(&ctx, material, palette)?;
         }
@@ -1546,33 +1613,41 @@ pub(crate) fn paint_surface(
     if alpha <= 0.004 {
         return Ok(());
     }
-    if alpha >= 0.996 {
-        cr.set_source_surface(surface, x, y)?;
-        cr.source().set_filter(cairo::Filter::Bilinear);
-        return cr.paint();
-    }
     let mat = cr.matrix();
     let (src_sx, src_sy) = surface.device_scale();
     let (dst_sx, dst_sy) = surface_device_scale(cr);
-    let pure_unit_scale = (mat.xx() - 1.0).abs() < 1e-6
-        && (mat.yy() - 1.0).abs() < 1e-6
-        && mat.xy().abs() < 1e-6
+    let axis_aligned = mat.xy().abs() < 1e-6
         && mat.yx().abs() < 1e-6
-        && (src_sx - dst_sx).abs() < 1e-6
-        && (src_sy - dst_sy).abs() < 1e-6;
-    cr.set_source_surface(surface, x, y)?;
-    if pure_unit_scale {
-        let tx = (mat.x0() + x) * dst_sx;
-        let ty = (mat.y0() + y) * dst_sy;
-        if (tx - tx.round()).abs() < 1e-3 && (ty - ty.round()).abs() < 1e-3 {
-            cr.source().set_filter(cairo::Filter::Nearest);
-        } else {
-            cr.source().set_filter(cairo::Filter::Bilinear);
-        }
+        && mat.xx() > 0.0
+        && mat.yy() > 0.0;
+    let unit_device_ratio = axis_aligned
+        && (mat.xx() * dst_sx - src_sx).abs() < 1e-3
+        && (mat.yy() * dst_sy - src_sy).abs() < 1e-3;
+    if unit_device_ratio {
+        // Snap the blit origin to an exact destination device pixel so settled
+        // cached text, rims, capsules, and icon plates copy 1:1 with zero blur.
+        let dev_x = (mat.xx() * x + mat.x0()) * dst_sx;
+        let dev_y = (mat.yy() * y + mat.y0()) * dst_sy;
+        let snapped_x = (dev_x.round() / dst_sx - mat.x0()) / mat.xx();
+        let snapped_y = (dev_y.round() / dst_sy - mat.y0()) / mat.yy();
+        cr.set_source_surface(surface, snapped_x, snapped_y)?;
+        cr.source().set_filter(cairo::Filter::Nearest);
     } else {
-        cr.source().set_filter(cairo::Filter::Bilinear);
+        cr.set_source_surface(surface, x, y)?;
+        let eff_x = mat.xx().hypot(mat.yx()) * dst_sx / src_sx.max(1e-6);
+        let eff_y = mat.xy().hypot(mat.yy()) * dst_sy / src_sy.max(1e-6);
+        let filter = if eff_x < 0.99 || eff_y < 0.99 {
+            cairo::Filter::Best
+        } else {
+            cairo::Filter::Good
+        };
+        cr.source().set_filter(filter);
     }
-    cr.paint_with_alpha(alpha)
+    if alpha >= 0.996 {
+        cr.paint()
+    } else {
+        cr.paint_with_alpha(alpha)
+    }
 }
 
 fn draw_ring_rim_cached(
@@ -1583,7 +1658,7 @@ fn draw_ring_rim_cached(
     thread_local! {
         static CACHE: RefCell<Option<(RingRimKey, ImageSurface)>> = const { RefCell::new(None) };
     }
-    let (sx, sy) = surface_device_scale(cr);
+    let (sx, sy) = raster_device_scale(cr);
     let key = RingRimKey {
         high_contrast,
         rim_top: rgb_bits(palette.rim_top),
@@ -1604,6 +1679,7 @@ fn draw_ring_rim_cached(
         surf.set_device_scale(sx, sy);
         {
             let ctx = Context::new(&surf)?;
+            configure_crisp_context(&ctx);
             ctx.translate(RING_CACHE_HALF, RING_CACHE_HALF);
             draw_ring_rim(&ctx, high_contrast, palette)?;
         }
@@ -1882,7 +1958,7 @@ fn draw_icon_foreground(
             paint_surface(cr, &surface, -width / 2.0, -height / 2.0, alpha)?;
         } else {
             cr.set_source_pixbuf(image, -width / 2.0, -height / 2.0);
-            cr.source().set_filter(cairo::Filter::Bilinear);
+            cr.source().set_filter(cairo::Filter::Best);
             if alpha < 1.0 {
                 cr.paint_with_alpha(alpha)?;
             } else {
@@ -1985,7 +2061,7 @@ fn cached_icon_plate_surface(
         static CACHE: RefCell<HashMap<IconPlateKey, CachedIconPlate>> =
             RefCell::new(HashMap::new());
     }
-    let (sx, sy) = surface_device_scale(cr);
+    let (sx, sy) = raster_device_scale(cr);
     let key = IconPlateKey {
         icon: item.icon,
         pixbuf_ptr: item.pixbuf.as_ref().map_or(0, |pb| pb.as_ptr() as usize),
@@ -2019,6 +2095,7 @@ fn cached_icon_plate_surface(
         surf.set_device_scale(sx, sy);
         {
             let ctx = Context::new(&surf)?;
+            configure_crisp_context(&ctx);
             ctx.translate(half, half);
             draw_icon_plate_uncached(&ctx, item, tint, 0.0, plate, icon_size, palette, 1.0)?;
         }
@@ -2933,8 +3010,10 @@ fn draw_inner(cr: &Context, geom: &Geometry, view: &View<'_>) -> Result<Region, 
     if scale <= 0.0 {
         return Ok(Region::create());
     }
+    let _raster_guard = RasterScaleGuard::new(geom.scale);
     let palette = view.palette;
     cr.save()?;
+    configure_crisp_context(cr);
     cr.translate(geom.center_x, geom.center_y);
     cr.scale(scale, scale);
     let material = Material::for_view(view);
@@ -3102,7 +3181,9 @@ pub fn draw_help_overlay(
     let x = -box_w * 0.5;
     let y = -box_h * 0.5;
 
+    let _raster_guard = RasterScaleGuard::new(geom.scale);
     cr.save()?;
+    configure_crisp_context(cr);
     cr.translate(hx, hy);
     cr.scale(scale, scale);
 
@@ -4315,5 +4396,66 @@ mod tests {
                 "3D ring center hole should stay transparent at scale={scale}"
             );
         }
+    }
+
+    #[test]
+    fn cached_surfaces_rasterize_at_effective_ui_scale_and_snap_1to1() {
+        let mut dst = ImageSurface::create(Format::ARgb32, 320, 120).unwrap();
+        dst.set_device_scale(2.0, 2.0);
+        let cr = Context::new(&dst).unwrap();
+        cr.translate(12.37, 18.63);
+        cr.scale(1.1, 1.1);
+
+        let _guard = RasterScaleGuard::new(1.1);
+        let cached = cached_text_surface(
+            &cr,
+            "Files",
+            12.0,
+            true,
+            0,
+            0,
+            EllipsizeMode::None,
+            Alignment::Left,
+            (1.0, 1.0, 1.0),
+            None,
+        )
+        .unwrap()
+        .expect("cached text surface");
+        let (sx, sy) = cached.surface.device_scale();
+        assert!((sx - 2.2).abs() < 1e-6 && (sy - 2.2).abs() < 1e-6);
+
+        // A 1px solid line in a matching-scale surface should copy 1:1 without
+        // blurring onto neighboring rows even when blitted at a fractional offset.
+        let src = ImageSurface::create(Format::ARgb32, 16, 16).unwrap();
+        src.set_device_scale(2.2, 2.2);
+        {
+            let sctx = Context::new(&src).unwrap();
+            sctx.identity_matrix();
+            sctx.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+            sctx.rectangle(0.0, 5.0 / 2.2, 16.0 / 2.2, 1.0 / 2.2);
+            sctx.fill().unwrap();
+        }
+        paint_surface(&cr, &src, 3.27, 4.41, 1.0).unwrap();
+        drop(cr);
+
+        let width = dst.width() as usize;
+        let height = dst.height() as usize;
+        let stride = dst.stride() as usize;
+        let data = dst.data().unwrap();
+        let mut full_rows = 0;
+        let mut partial_rows = 0;
+        for y in 0..height {
+            let mut max_a = 0u8;
+            for x in 0..width {
+                max_a = max_a.max(data[y * stride + x * 4 + 3]);
+            }
+            if max_a == 255 {
+                full_rows += 1;
+            } else if max_a > 0 {
+                partial_rows += 1;
+            }
+        }
+        assert_eq!(full_rows, 1, "1px line should land on exactly one device row");
+        assert_eq!(partial_rows, 0, "1:1 pixel-snapped blit should not bleed into adjacent rows");
     }
 }

@@ -52,6 +52,7 @@ pub struct Bounds {
     cx: f64,
     cy: f64,
     scale: f64,
+    settled_scale: f64,
     width: f64,
     height: f64,
     radius: f64,
@@ -150,6 +151,7 @@ impl Bounds {
             list_rows,
             list_rows_settled: motion.list_rows_settled(),
             scale,
+            settled_scale: fit,
             t,
             box_t: w_box,
             list_t: w_list,
@@ -888,7 +890,7 @@ fn draw_settled_box_shell_cached(
     thread_local! {
         static CACHE: RefCell<Option<(SettledBoxKey, ImageSurface)>> = const { RefCell::new(None) };
     }
-    let (sx, sy) = surface_device_scale(cr);
+    let (sx, sy) = raster_device_scale(cr);
     let key = SettledBoxKey {
         width: b.width.to_bits(),
         height: b.height.to_bits(),
@@ -922,6 +924,7 @@ fn draw_settled_box_shell_cached(
         surf.set_device_scale(sx, sy);
         {
             let ctx = Context::new(&surf)?;
+            configure_crisp_context(&ctx);
             ctx.translate(half_w, half_h);
             draw_box_shadow(&ctx, b, p, false)?;
             draw_box_glass(&ctx, b, material, p)?;
@@ -1106,10 +1109,12 @@ pub fn draw(
     if b.scale <= 0.0 {
         return Ok(Region::create());
     }
+    let _raster_guard = RasterScaleGuard::new(b.settled_scale);
     let p = view.palette;
     let material = Material::for_view(view);
     let settled = b.t >= 0.9999 && b.hole == 0.0 && b.box_t >= 0.9999;
     cr.save()?;
+    configure_crisp_context(cr);
     cr.translate(b.cx, b.cy);
     cr.scale(b.scale, b.scale);
 
@@ -1518,10 +1523,12 @@ pub fn draw_list(
     if b.scale <= 0.0 {
         return Ok(Region::create());
     }
+    let _raster_guard = RasterScaleGuard::new(b.settled_scale);
     let p = view.palette;
     let material = Material::for_view(view);
     let settled = b.t >= 0.9999 && b.hole == 0.0 && b.list_t >= 0.9999 && b.list_rows_settled;
     cr.save()?;
+    configure_crisp_context(cr);
     cr.translate(b.cx, b.cy);
     cr.scale(b.scale, b.scale);
 
@@ -2082,7 +2089,7 @@ fn draw_color_sv_cached(
     h: f64,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
-    let (sx, sy) = surface_device_scale(cr);
+    let (sx, sy) = raster_device_scale(cr);
     // Quantize hue to 0.1° (3600 steps) so morph frames and SV drags always hit cache.
     let hue_tenths = (hue.rem_euclid(360.0) * 10.0).round() as u32 % 3600;
     let key = ColorSvKey {
@@ -2146,7 +2153,7 @@ fn draw_color_hue_cached(
     border: Rgb,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
-    let (sx, sy) = surface_device_scale(cr);
+    let (sx, sy) = raster_device_scale(cr);
     let key = ColorHueKey {
         w: w.to_bits(),
         h: h.to_bits(),
@@ -2203,10 +2210,12 @@ pub fn draw_input(
     if b.scale <= 0.0 {
         return Ok(Region::create());
     }
+    let _raster_guard = RasterScaleGuard::new(b.settled_scale);
     let p = view.palette;
     let material = Material::for_view(view);
     let settled = b.t >= 0.9999 && b.hole == 0.0 && b.input_t >= 0.9999;
     cr.save()?;
+    configure_crisp_context(cr);
     cr.translate(b.cx, b.cy);
     cr.scale(b.scale, b.scale);
 
@@ -2681,10 +2690,12 @@ pub fn draw_slider(
     if b.scale <= 0.0 {
         return Ok(Region::create());
     }
+    let _raster_guard = RasterScaleGuard::new(b.settled_scale);
     let p = view.palette;
     let material = Material::for_view(view);
     let settled = b.t >= 0.9999 && b.hole == 0.0 && b.input_t >= 0.9999;
     cr.save()?;
+    configure_crisp_context(cr);
     cr.translate(b.cx, b.cy);
     cr.scale(b.scale, b.scale);
 
