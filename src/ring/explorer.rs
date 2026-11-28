@@ -4,11 +4,13 @@
 use super::*;
 use crate::menu::{GRID_COLUMNS, GRID_ROWS, LIST_ROWS, PAGE_SIZE};
 use crate::motion::Sector;
+use crate::settings::SliderField;
+use gtk::cairo::LinearGradient;
 
 const CELL_W: f64 = 142.0;
 const CELL_H: f64 = 110.0;
-const LEFT: f64 = 14.0;
-const RIGHT_PAD: f64 = 20.0;
+const LEFT: f64 = 16.0;
+const RIGHT_PAD: f64 = 18.0;
 const WIDTH: f64 = LEFT + GRID_COLUMNS as f64 * CELL_W + RIGHT_PAD;
 const GRID_H: f64 = CELL_H * GRID_ROWS as f64;
 const HEADER_PLAIN: f64 = 48.0;
@@ -21,8 +23,9 @@ const LIST_ROW_H: f64 = 42.0;
 const LIST_FOOTER: f64 = 10.0;
 
 const INPUT_W: f64 = 388.0;
-const INPUT_H: f64 = 160.0;
-pub const COLOR_INPUT_H: f64 = 362.0;
+pub const INPUT_H: f64 = 172.0;
+pub const SLIDER_INPUT_H: f64 = 186.0;
+pub const COLOR_INPUT_H: f64 = 378.0;
 const INPUT_HEADER: f64 = 46.0;
 const INPUT_FOOTER: f64 = 54.0;
 
@@ -33,6 +36,15 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+fn rubberband(offset: f64, dim: f64, coeff: f64) -> f64 {
+    if offset == 0.0 || dim <= 0.0 {
+        return 0.0;
+    }
+    let sign = offset.signum();
+    let d = offset.abs();
+    sign * (1.0 - (1.0 / ((d * coeff / dim) + 1.0))) * dim
 }
 
 #[derive(Clone, Copy)]
@@ -55,10 +67,12 @@ pub struct Bounds {
 }
 
 impl Bounds {
+    #[cfg(test)]
     pub fn new(size: (f64, f64), anchor: (f64, f64), has_query: bool, motion: &Motion) -> Self {
-        Self::new_with_input_height(size, anchor, has_query, motion, INPUT_H)
+        Self::new_scaled_with_input_height(size, anchor, has_query, motion, INPUT_H, 1.0)
     }
 
+    #[cfg(test)]
     pub fn new_with_input_height(
         size: (f64, f64),
         anchor: (f64, f64),
@@ -66,6 +80,22 @@ impl Bounds {
         motion: &Motion,
         input_h: f64,
     ) -> Self {
+        Self::new_scaled_with_input_height(size, anchor, has_query, motion, input_h, 1.0)
+    }
+
+    pub fn new_scaled_with_input_height(
+        size: (f64, f64),
+        anchor: (f64, f64),
+        has_query: bool,
+        motion: &Motion,
+        input_h: f64,
+        ui_scale: f64,
+    ) -> Self {
+        let user_scale = if ui_scale.is_finite() {
+            ui_scale.clamp(0.6, 2.0)
+        } else {
+            1.0
+        };
         let grid_header = if has_query {
             HEADER_QUERY
         } else {
@@ -94,12 +124,13 @@ impl Bounds {
 
         let fit = (size.0 / (target_w + 20.0))
             .min(size.1 / (target_h + 20.0))
-            .min(1.0);
+            .min(user_scale)
+            .max(0.0);
         let center = |anchor: f64, extent: f64, screen: f64| {
             let margin = (extent / 2.0 + 8.0) * fit;
             anchor.max(margin).min(screen - margin)
         };
-        let ring = Geometry::new(size.0, size.1, anchor.0, anchor.1);
+        let ring = Geometry::new_scaled(size.0, size.1, anchor.0, anchor.1, user_scale);
         let scale = lerp(ring.scale, fit, t) * motion.scale();
         // Interpolate screen-space extents as well as the center on small outputs.
         let extent = |from, to| {
@@ -260,9 +291,10 @@ impl Bounds {
 
     fn list_row(&self, sector: &Sector<'_>, has_scrollbar: bool) -> Tile {
         let index = sector.slot.last_index();
-        let right_pad = if has_scrollbar { 20.0 } else { 14.0 };
-        let row_w = LIST_W - 14.0 - right_pad;
-        let rx = (14.0 - right_pad) * 0.5;
+        let left_pad = 16.0;
+        let right_pad = if has_scrollbar { 20.0 } else { 16.0 };
+        let row_w = LIST_W - left_pad - right_pad;
+        let rx = (left_pad - right_pad) * 0.5;
         let body_h = self.list_body_height();
         let ry = self.header + (index as f64 + 0.5) * LIST_ROW_H
             - (self.header + body_h + LIST_FOOTER) * 0.5;
@@ -361,9 +393,8 @@ impl Bounds {
         let top = -self.height / 2.0;
         let x = -self.width / 2.0 + 18.0;
         let w = (self.width - 36.0).max(40.0);
-        let body_h = (self.height - self.header - self.footer).max(40.0);
         let h = 40.0;
-        let y = top + self.header + (body_h - h) * 0.5;
+        let y = top + self.header + 10.0;
         (x, y, w, h)
     }
 
@@ -456,6 +487,70 @@ impl Bounds {
             }
         }
         None
+    }
+
+    fn input_eye_rect(&self) -> (f64, f64, f64, f64) {
+        let (fx, fy, fw, fh) = self.input_field_rect();
+        let w = 32.0;
+        let h = fh - 6.0;
+        (fx + fw - w - 4.0, fy + 3.0, w, h)
+    }
+
+    pub fn hit_input_eye(&self, pos: (f64, f64)) -> bool {
+        let (x, y) = self.local(pos);
+        if !self.inside(x, y) || self.input_t < 0.45 {
+            return false;
+        }
+        let (ex, ey, ew, eh) = self.input_eye_rect();
+        x >= ex && x <= ex + ew && y >= ey && y <= ey + eh
+    }
+
+    pub fn slider_track_rect(&self) -> (f64, f64, f64, f64) {
+        let top = -self.height * 0.5;
+        let x = -self.width * 0.5 + 24.0;
+        let w = (self.width - 48.0).max(80.0);
+        let body_top = top + self.header;
+        let body_h = (self.height - self.header - self.footer).max(40.0);
+        let h = 10.0;
+        let y = body_top + body_h * 0.38 - h * 0.5;
+        (x, y, w, h)
+    }
+
+    pub fn slider_thumb_center(&self, visual_value: f64, overshoot: f64) -> (f64, f64) {
+        let (tx, ty, tw, th) = self.slider_track_rect();
+        let frac = (visual_value / 100.0).clamp(0.0, 1.0);
+        (tx + frac * tw + overshoot, ty + th * 0.5)
+    }
+
+    pub fn hit_slider_track(&self, pos: (f64, f64)) -> bool {
+        let (x, y) = self.local(pos);
+        if !self.inside(x, y) || self.input_t < 0.45 {
+            return false;
+        }
+        let (tx, ty, tw, th) = self.slider_track_rect();
+        x >= tx - 16.0 && x <= tx + tw + 16.0 && y >= ty - 18.0 && y <= ty + th + 18.0
+    }
+
+    pub fn slider_grab_offset(&self, pos: (f64, f64), visual_value: f64) -> f64 {
+        let (x, _) = self.local(pos);
+        let (thumb_x, _) = self.slider_thumb_center(visual_value, 0.0);
+        let dx = x - thumb_x;
+        if dx.abs() <= 16.0 { dx } else { 0.0 }
+    }
+
+    pub fn slider_drag_value(&self, pos: (f64, f64), grab_offset_x: f64) -> (u8, f64, f64) {
+        let (x, _) = self.local(pos);
+        let (tx, _, tw, _) = self.slider_track_rect();
+        let raw_px = (x - grab_offset_x) - tx;
+        let overshoot = if raw_px < 0.0 {
+            rubberband(raw_px, 40.0, 0.55).clamp(-6.0, 0.0)
+        } else if raw_px > tw {
+            rubberband(raw_px - tw, 40.0, 0.55).clamp(0.0, 6.0)
+        } else {
+            0.0
+        };
+        let exact = (raw_px / tw * 100.0).clamp(0.0, 100.0);
+        (exact.round() as u8, exact, overshoot)
     }
 
     fn path(&self, cr: &Context) {
@@ -653,13 +748,8 @@ fn draw_cached_label(
 }
 
 fn draw_soft_divider(cr: &Context, width: f64, y: f64, rgb: Rgb, alpha: f64) -> Result<(), cairo::Error> {
-    let half = width / 2.0 - 16.0;
-    let grad = LinearGradient::new(-half, y, half, y);
-    grad.add_color_stop_rgba(0.0, rgb.0, rgb.1, rgb.2, 0.0);
-    grad.add_color_stop_rgba(0.12, rgb.0, rgb.1, rgb.2, alpha);
-    grad.add_color_stop_rgba(0.88, rgb.0, rgb.1, rgb.2, alpha);
-    grad.add_color_stop_rgba(1.0, rgb.0, rgb.1, rgb.2, 0.0);
-    cr.set_source(&grad)?;
+    let half = width / 2.0 - 20.0;
+    color(cr, rgb, alpha);
     cr.set_line_width(1.0);
     cr.move_to(-half, y);
     cr.line_to(half, y);
@@ -720,64 +810,8 @@ fn draw_box_glass(
     p: &Palette,
 ) -> Result<(), cairo::Error> {
     b.path(cr);
-    let glass = LinearGradient::new(0.0, -b.height / 2.0, 0.0, b.height / 2.0);
-    for (at, (r, g, blue), ring_alpha, box_frosted, box_translucent) in [
-        (0.0, p.ring_top, 0.61, 0.78, 0.91),
-        (0.45, p.ring_mid, 0.55, 0.74, 0.89),
-        (1.0, p.ring_bottom, 0.63, 0.80, 0.93),
-    ] {
-        glass.add_color_stop_rgba(
-            at,
-            r,
-            g,
-            blue,
-            material.opacity(
-                lerp(ring_alpha, box_frosted, b.t),
-                lerp(ring_alpha + 0.1, box_translucent, b.t),
-            ),
-        );
-    }
-    cr.set_source(&glass)?;
+    color(cr, p.ring_fill(), material.panel_opacity(b.t, 0.96, 1.0));
     cr.fill()
-}
-
-fn draw_top_sheen(
-    cr: &Context,
-    b: Bounds,
-    p: &Palette,
-    alpha_scale: f64,
-) -> Result<(), cairo::Error> {
-    let top = -b.height / 2.0;
-    let sheen = LinearGradient::new(0.0, top, 0.0, top + 28.0);
-    sheen.add_color_stop_rgba(
-        0.0,
-        p.rim_top.0,
-        p.rim_top.1,
-        p.rim_top.2,
-        0.08 * alpha_scale,
-    );
-    sheen.add_color_stop_rgba(1.0, p.rim_top.0, p.rim_top.1, p.rim_top.2, 0.0);
-    cr.new_path();
-    if b.radius <= 28.0 {
-        let left = -b.width / 2.0;
-        let right = b.width / 2.0;
-        let r = b.radius;
-        cr.arc(right - r, top + r, r, -FRAC_PI_2, 0.0);
-        cr.line_to(right, top + 28.0);
-        cr.line_to(left, top + 28.0);
-        cr.arc(left + r, top + r, r, PI, PI + FRAC_PI_2);
-        cr.close_path();
-        cr.set_source(&sheen)?;
-        cr.fill()
-    } else {
-        cr.save()?;
-        rounded_rect(cr, -b.width / 2.0, top, b.width, b.height, b.radius);
-        cr.clip();
-        cr.rectangle(-b.width / 2.0, top, b.width, 28.0);
-        cr.set_source(&sheen)?;
-        cr.fill()?;
-        cr.restore()
-    }
 }
 
 fn draw_outer_rim(
@@ -786,10 +820,6 @@ fn draw_outer_rim(
     high_contrast: bool,
     p: &Palette,
 ) -> Result<(), cairo::Error> {
-    let rim = LinearGradient::new(0.0, -b.height / 2.0, 0.0, b.height / 2.0);
-    for (at, (r, g, blue), alpha) in [(0.0, p.rim_top, 0.70), (1.0, p.rim_bottom, 0.30)] {
-        rim.add_color_stop_rgba(at, r, g, blue, if high_contrast { 1.0 } else { alpha });
-    }
     cr.new_path();
     rounded_rect(
         cr,
@@ -799,7 +829,29 @@ fn draw_outer_rim(
         b.height,
         b.radius,
     );
-    cr.set_source(&rim)?;
+    color(cr, p.rim_stroke(), if high_contrast { 1.0 } else { 0.45 });
+    cr.set_line_width(if high_contrast { 1.8 } else { 1.0 });
+    cr.stroke()
+}
+
+fn draw_hole_rim(
+    cr: &Context,
+    hole: f64,
+    high_contrast: bool,
+    p: &Palette,
+) -> Result<(), cairo::Error> {
+    if hole <= 2.0 {
+        return Ok(());
+    }
+    let hole_alpha = smoothstep(2.0, INNER * 0.65, hole);
+    cr.new_path();
+    cr.arc(0.0, 0.0, hole, 0.0, TAU);
+    cr.close_path();
+    color(
+        cr,
+        p.rim_stroke(),
+        hole_alpha * if high_contrast { 1.0 } else { 0.45 },
+    );
     cr.set_line_width(if high_contrast { 1.8 } else { 1.0 });
     cr.stroke()
 }
@@ -873,9 +925,6 @@ fn draw_settled_box_shell_cached(
             ctx.translate(half_w, half_h);
             draw_box_shadow(&ctx, b, p, false)?;
             draw_box_glass(&ctx, b, material, p)?;
-            if !high_contrast {
-                draw_top_sheen(&ctx, b, p, 1.0)?;
-            }
             draw_soft_divider(
                 &ctx,
                 b.width,
@@ -936,7 +985,7 @@ fn draw_tile(
         cr.scale(tile.emerge_scale, tile.emerge_scale);
     }
     if draw_card && let Some(face) = slot.faces.last() {
-        let tint = p.accent(face.item.icon);
+        let tint = view.item_accent(face.item.icon);
         let focus = slot.focus().clamp(0.0, 1.0);
         let fill_alpha = if pressed {
             0.27
@@ -983,7 +1032,7 @@ fn draw_tile(
         if tilt.abs() >= 0.003 {
             cr.rotate(tilt);
         }
-        draw_icon_plate(cr, item, 0.0, plate, icon_size, p, alpha)?;
+        draw_icon_plate_tinted(cr, item, view.item_accent(item.icon), 0.0, plate, icon_size, p, alpha)?;
         cr.restore()?;
 
         // Cache-friendly tile labels: short labels share one unconstrained surface
@@ -1064,6 +1113,13 @@ pub fn draw(
     cr.translate(b.cx, b.cy);
     cr.scale(b.scale, b.scale);
 
+    if material.uses_backdrop()
+        && let Some(bd) = view.backdrop
+    {
+        b.path(cr);
+        bd.paint_clipped(cr, 1.0)?;
+        cr.new_path();
+    }
     if settled {
         draw_settled_box_shell_cached(cr, b, material, view.high_contrast, p)?;
     } else {
@@ -1119,11 +1175,6 @@ pub fn draw(
         let x = -b.width / 2.0 + 20.0;
         let top = -b.height / 2.0;
 
-        // Subtle inner top specular catchlight for translucent glass depth.
-        if !settled && !view.high_contrast {
-            draw_top_sheen(cr, b, p, box_chrome)?;
-        }
-
         let range_text = if grid.total > 0 {
             format!(
                 "{}–{} / {}",
@@ -1178,22 +1229,7 @@ pub fn draw(
                 cr.push_group();
             }
             rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, 8.0);
-            let bar_bg = LinearGradient::new(0.0, bar_y, 0.0, bar_y + bar_h);
-            bar_bg.add_color_stop_rgba(
-                0.0,
-                p.capsule_top.0,
-                p.capsule_top.1,
-                p.capsule_top.2,
-                material.opacity(0.55, 0.72),
-            );
-            bar_bg.add_color_stop_rgba(
-                1.0,
-                p.capsule_bottom.0,
-                p.capsule_bottom.1,
-                p.capsule_bottom.2,
-                material.opacity(0.65, 0.80),
-            );
-            cr.set_source(&bar_bg)?;
+            color(cr, p.recessed_fill(), material.opacity(0.60, 0.76));
             cr.fill_preserve()?;
             cr.set_line_width(if view.high_contrast { 1.2 } else { 0.8 });
             color(
@@ -1242,20 +1278,21 @@ pub fn draw(
             color(
                 cr,
                 p.divider,
-                (if view.high_contrast { 0.30 } else { 0.09 }) * box_chrome,
+                (if view.high_contrast { 0.30 } else { 0.10 }) * box_chrome,
             );
             cr.fill()?;
 
             rounded_rect(cr, track_x, thumb_top, 4.0, height, 2.0);
+            let thumb_rgb = lerp_rgb(p.text_suggestion, p.text_primary, 0.35);
             color(
                 cr,
-                p.rim_top,
+                thumb_rgb,
                 (if view.high_contrast {
                     0.95
                 } else if grid.dragging_thumb {
                     0.85
                 } else {
-                    0.50
+                    0.52
                 }) * box_chrome,
             );
             cr.fill()?;
@@ -1290,33 +1327,12 @@ pub fn draw(
     if !settled {
         let prev_tol = cr.tolerance();
         cr.set_tolerance(0.35);
-        // Outer glass rim (matches ring::draw rim stroke).
         draw_outer_rim(cr, b, view.high_contrast, p)?;
-
-        // Inner hole rim fades smoothly as the hole closes.
-        if b.hole > 2.0 {
-            let hole_alpha = smoothstep(2.0, INNER * 0.65, b.hole);
-            let hole_rim = LinearGradient::new(0.0, -b.hole, 0.0, b.hole);
-            for (at, (r, g, blue), alpha) in [(0.0, p.rim_top, 0.70), (1.0, p.rim_bottom, 0.27)] {
-                hole_rim.add_color_stop_rgba(
-                    at,
-                    r,
-                    g,
-                    blue,
-                    hole_alpha * if view.high_contrast { 1.0 } else { alpha },
-                );
-            }
-            cr.new_path();
-            cr.arc(0.0, 0.0, b.hole, 0.0, TAU);
-            cr.close_path();
-            cr.set_source(&hole_rim)?;
-            cr.set_line_width(if view.high_contrast { 1.8 } else { 1.0 });
-            cr.stroke()?;
-        }
+        draw_hole_rim(cr, b.hole, view.high_contrast, p)?;
         cr.set_tolerance(prev_tol);
     }
 
-    let mask = if material == Material::Frosted {
+    let mask = if material.uses_compositor_blur() {
         b.blur_region()?
     } else {
         Region::create()
@@ -1378,7 +1394,7 @@ fn draw_list_row(
     }
 
     if draw_card && let Some(face) = slot.faces.last() {
-        let tint = p.accent(face.item.icon);
+        let tint = view.item_accent(face.item.icon);
         let fill_alpha = if pressed {
             0.27
         } else {
@@ -1429,9 +1445,10 @@ fn draw_list_row(
         }
         let item = &face.item;
         if departing_icon_alpha > 0.01 {
-            draw_icon_plate(
+            draw_icon_plate_tinted(
                 cr,
                 item,
+                view.item_accent(item.icon),
                 lerp(-9.0, 0.0, bounds.t),
                 32.0,
                 20.0,
@@ -1481,7 +1498,7 @@ fn draw_list_row(
             let dot_alpha = smoothstep(0.45, 0.85, bounds.list_t) * alpha;
             if dot_alpha > 0.01 {
                 let dot_x = row.width / 2.0 - 16.0;
-                let tint = p.accent(item.icon);
+                let tint = view.item_accent(item.icon);
                 cr.new_sub_path();
                 cr.arc(dot_x, 0.0, 3.6, 0.0, TAU);
                 color(cr, tint, (if view.high_contrast { 1.0 } else { 0.92 }) * dot_alpha);
@@ -1508,6 +1525,13 @@ pub fn draw_list(
     cr.translate(b.cx, b.cy);
     cr.scale(b.scale, b.scale);
 
+    if material.uses_backdrop()
+        && let Some(bd) = view.backdrop
+    {
+        b.path(cr);
+        bd.paint_clipped(cr, 1.0)?;
+        cr.new_path();
+    }
     if settled {
         draw_settled_box_shell_cached(cr, b, material, view.high_contrast, p)?;
     } else {
@@ -1542,10 +1566,6 @@ pub fn draw_list(
         let x = -b.width / 2.0 + 20.0;
         let top = -b.height / 2.0;
 
-        if !settled && !view.high_contrast {
-            draw_top_sheen(cr, b, p, box_chrome)?;
-        }
-
         let title = if view.title.is_empty() {
             "Choose Option"
         } else {
@@ -1576,22 +1596,7 @@ pub fn draw_list(
                 cr.push_group();
             }
             rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, 8.0);
-            let bar_bg = LinearGradient::new(0.0, bar_y, 0.0, bar_y + bar_h);
-            bar_bg.add_color_stop_rgba(
-                0.0,
-                p.capsule_top.0,
-                p.capsule_top.1,
-                p.capsule_top.2,
-                material.opacity(0.55, 0.72),
-            );
-            bar_bg.add_color_stop_rgba(
-                1.0,
-                p.capsule_bottom.0,
-                p.capsule_bottom.1,
-                p.capsule_bottom.2,
-                material.opacity(0.65, 0.80),
-            );
-            cr.set_source(&bar_bg)?;
+            color(cr, p.recessed_fill(), material.opacity(0.60, 0.76));
             cr.fill_preserve()?;
             cr.set_line_width(if view.high_contrast { 1.2 } else { 0.8 });
             color(
@@ -1641,20 +1646,21 @@ pub fn draw_list(
             color(
                 cr,
                 p.divider,
-                (if view.high_contrast { 0.30 } else { 0.09 }) * box_chrome,
+                (if view.high_contrast { 0.30 } else { 0.10 }) * box_chrome,
             );
             cr.fill()?;
 
             rounded_rect(cr, track_x, thumb_top, 4.0, height, 2.0);
+            let thumb_rgb = lerp_rgb(p.text_suggestion, p.text_primary, 0.35);
             color(
                 cr,
-                p.rim_top,
+                thumb_rgb,
                 (if view.high_contrast {
                     0.95
                 } else if list.dragging_thumb {
                     0.85
                 } else {
-                    0.50
+                    0.52
                 }) * box_chrome,
             );
             cr.fill()?;
@@ -1665,29 +1671,11 @@ pub fn draw_list(
         let prev_tol = cr.tolerance();
         cr.set_tolerance(0.35);
         draw_outer_rim(cr, b, view.high_contrast, p)?;
-        if b.hole > 2.0 {
-            let hole_alpha = smoothstep(2.0, INNER * 0.65, b.hole);
-            let hole_rim = LinearGradient::new(0.0, -b.hole, 0.0, b.hole);
-            for (at, (r, g, blue), alpha) in [(0.0, p.rim_top, 0.70), (1.0, p.rim_bottom, 0.27)] {
-                hole_rim.add_color_stop_rgba(
-                    at,
-                    r,
-                    g,
-                    blue,
-                    hole_alpha * if view.high_contrast { 1.0 } else { alpha },
-                );
-            }
-            cr.new_path();
-            cr.arc(0.0, 0.0, b.hole, 0.0, TAU);
-            cr.close_path();
-            cr.set_source(&hole_rim)?;
-            cr.set_line_width(if view.high_contrast { 1.8 } else { 1.0 });
-            cr.stroke()?;
-        }
+        draw_hole_rim(cr, b.hole, view.high_contrast, p)?;
         cr.set_tolerance(prev_tol);
     }
 
-    let mask = if material == Material::Frosted {
+    let mask = if material.uses_compositor_blur() {
         b.blur_region()?
     } else {
         Region::create()
@@ -1774,8 +1762,11 @@ pub fn hsv_to_rgb(h: f64, s: f64, v: f64) -> (u8, u8, u8) {
 #[derive(Clone)]
 pub struct InputState {
     pub title: String,
+    pub placeholder: String,
     pub text: String,
+    pub error: Option<String>,
     pub password: bool,
+    pub reveal_password: bool,
     pub cursor: usize,
     pub selection: Option<(usize, usize)>,
     pub selected_button: Option<usize>,
@@ -1783,6 +1774,150 @@ pub struct InputState {
     pub shortcuts: bool,
     pub accent: Rgb,
     pub color: Option<ColorPickerState>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SliderState {
+    pub field: SliderField,
+    pub value: u8,
+    pub visual_value: f64,
+    pub visual_vel: f64,
+    pub overshoot: f64,
+    pub overshoot_vel: f64,
+    pub thumb_scale: f64,
+    pub thumb_scale_vel: f64,
+    pub dragging: bool,
+    pub hovered: bool,
+    pub grab_offset_x: f64,
+    pub selected_button: Option<usize>,
+    pub pressed_button: Option<usize>,
+    pub shortcuts: bool,
+    pub accent: Rgb,
+}
+
+fn step_critical_spring(value: &mut f64, vel: &mut f64, goal: f64, dt: f64, omega: f64) -> bool {
+    let offset = *value - goal;
+    let slope = *vel + omega * offset;
+    let decay = (-omega * dt).exp();
+    *value = goal + decay * (offset + slope * dt);
+    *vel = decay * (*vel - omega * slope * dt);
+    if (*value - goal).abs() < 0.001 && vel.abs() < 0.01 {
+        *value = goal;
+        *vel = 0.0;
+        return false;
+    }
+    true
+}
+
+impl SliderState {
+    pub fn new(field: SliderField, initial_value: u8, shortcuts: bool, accent: Rgb) -> Self {
+        let v = initial_value.min(100);
+        Self {
+            field,
+            value: v,
+            visual_value: f64::from(v),
+            visual_vel: 0.0,
+            overshoot: 0.0,
+            overshoot_vel: 0.0,
+            thumb_scale: 1.0,
+            thumb_scale_vel: 0.0,
+            dragging: false,
+            hovered: false,
+            grab_offset_x: 0.0,
+            selected_button: None,
+            pressed_button: None,
+            shortcuts,
+            accent,
+        }
+    }
+
+    pub fn set_dragged(&mut self, value: u8, exact: f64, overshoot: f64, reduced_motion: bool) {
+        self.value = value.min(100);
+        self.visual_value = exact.clamp(0.0, 100.0);
+        self.visual_vel = 0.0;
+        self.overshoot = if reduced_motion { 0.0 } else { overshoot };
+        self.overshoot_vel = 0.0;
+    }
+
+    pub fn set_stepped(&mut self, value: u8, reduced_motion: bool) {
+        let v = value.min(100);
+        self.value = v;
+        if reduced_motion {
+            self.visual_value = f64::from(v);
+            self.visual_vel = 0.0;
+            self.overshoot = 0.0;
+            self.overshoot_vel = 0.0;
+        }
+    }
+
+    pub fn step_by(&mut self, delta: i16, reduced_motion: bool) -> bool {
+        let next = (i16::from(self.value) + delta).clamp(0, 100) as u8;
+        if next == self.value {
+            return false;
+        }
+        self.set_stepped(next, reduced_motion);
+        true
+    }
+
+    pub fn end_drag(&mut self, reduced_motion: bool) {
+        self.dragging = false;
+        self.grab_offset_x = 0.0;
+        if reduced_motion {
+            self.visual_value = f64::from(self.value);
+            self.visual_vel = 0.0;
+            self.overshoot = 0.0;
+            self.overshoot_vel = 0.0;
+            self.thumb_scale = if self.hovered { 1.08 } else { 1.0 };
+            self.thumb_scale_vel = 0.0;
+        }
+    }
+
+    pub fn step(&mut self, dt: f64, reduced_motion: bool) -> bool {
+        let goal_val = f64::from(self.value);
+        let goal_scale = if self.dragging {
+            1.16
+        } else if self.hovered {
+            1.08
+        } else {
+            1.0
+        };
+        if reduced_motion {
+            let changed = (!self.dragging && (self.visual_value - goal_val).abs() > 0.001)
+                || (!self.dragging && self.overshoot.abs() > 0.001)
+                || (self.thumb_scale - goal_scale).abs() > 0.001;
+            if !self.dragging {
+                self.visual_value = goal_val;
+                self.visual_vel = 0.0;
+                self.overshoot = 0.0;
+                self.overshoot_vel = 0.0;
+            }
+            self.thumb_scale = goal_scale;
+            self.thumb_scale_vel = 0.0;
+            return changed;
+        }
+        let mut active = false;
+        if !self.dragging {
+            active |= step_critical_spring(&mut self.visual_value, &mut self.visual_vel, goal_val, dt, 44.0);
+            active |= step_critical_spring(&mut self.overshoot, &mut self.overshoot_vel, 0.0, dt, 44.0);
+        }
+        active |= step_critical_spring(&mut self.thumb_scale, &mut self.thumb_scale_vel, goal_scale, dt, 44.0);
+        active
+    }
+
+    pub fn is_animating(&self) -> bool {
+        let goal_val = f64::from(self.value);
+        let goal_scale = if self.dragging {
+            1.16
+        } else if self.hovered {
+            1.08
+        } else {
+            1.0
+        };
+        (!self.dragging && ((self.visual_value - goal_val).abs() > 0.001 || self.visual_vel.abs() > 0.01))
+            || (!self.dragging && (self.overshoot.abs() > 0.001 || self.overshoot_vel.abs() > 0.01))
+            || (self.thumb_scale - goal_scale).abs() > 0.001
+            || self.thumb_scale_vel.abs() > 0.01
+    }
 }
 
 fn char_to_byte_index(s: &str, char_idx: usize) -> usize {
@@ -1823,24 +1958,14 @@ fn draw_input_button(
 
     rounded_rect(cr, -bw * 0.5, -bh * 0.5, bw, bh, 9.0);
     if primary {
-        let bg = LinearGradient::new(0.0, -bh * 0.5, 0.0, bh * 0.5);
-        let top_a = if pressed {
-            0.38
+        let fill_a = if pressed {
+            0.32
         } else if selected {
-            0.28 + 0.08 * focus
+            0.23 + 0.07 * focus
         } else {
-            0.18 + 0.12 * focus
+            0.15 + 0.10 * focus
         } * alpha;
-        let bot_a = if pressed {
-            0.26
-        } else if selected {
-            0.18 + 0.06 * focus
-        } else {
-            0.10 + 0.08 * focus
-        } * alpha;
-        bg.add_color_stop_rgba(0.0, accent.0, accent.1, accent.2, top_a);
-        bg.add_color_stop_rgba(1.0, accent.0, accent.1, accent.2, bot_a);
-        cr.set_source(&bg)?;
+        color(cr, accent, fill_a);
         cr.fill_preserve()?;
         cr.set_line_width(if high_contrast { 1.6 } else { 1.0 });
         color(
@@ -1856,41 +1981,26 @@ fn draw_input_button(
         );
         cr.stroke()?;
     } else {
-        let bg = LinearGradient::new(0.0, -bh * 0.5, 0.0, bh * 0.5);
         let boost = if pressed {
-            0.16
+            0.14
         } else if selected {
-            0.10
+            0.09
         } else {
-            0.06 * focus
+            0.05 * focus
         };
-        bg.add_color_stop_rgba(
-            0.0,
-            p.capsule_top.0,
-            p.capsule_top.1,
-            p.capsule_top.2,
-            (0.62 + boost) * alpha,
-        );
-        bg.add_color_stop_rgba(
-            1.0,
-            p.capsule_bottom.0,
-            p.capsule_bottom.1,
-            p.capsule_bottom.2,
-            (0.74 + boost) * alpha,
-        );
-        cr.set_source(&bg)?;
+        color(cr, p.recessed_fill(), (0.68 + boost) * alpha);
         cr.fill_preserve()?;
         cr.set_line_width(if high_contrast { 1.5 } else { 0.95 });
-        let border_tint = lerp_rgb(p.capsule_border, p.accent_windows, 0.35 * focus);
+        let border_tint = lerp_rgb(p.capsule_border, p.text_primary, 0.28 * focus);
         color(
             cr,
             border_tint,
             if high_contrast {
                 0.95 * alpha
             } else if pressed || selected {
-                0.68 * alpha
+                0.64 * alpha
             } else {
-                (0.32 + 0.26 * focus) * alpha
+                (0.32 + 0.22 * focus) * alpha
             },
         );
         cr.stroke()?;
@@ -1936,7 +2046,7 @@ fn draw_input_button(
             true,
             (badge_x + badge_w * 0.5, 0.0),
             badge_w,
-            if primary { p.rim_top } else { p.text_primary },
+            p.text_primary,
             p.text_shadow,
             (if selected || pressed { 0.96 } else { 0.84 }) * alpha,
         )?;
@@ -2100,6 +2210,13 @@ pub fn draw_input(
     cr.translate(b.cx, b.cy);
     cr.scale(b.scale, b.scale);
 
+    if material.uses_backdrop()
+        && let Some(bd) = view.backdrop
+    {
+        b.path(cr);
+        bd.paint_clipped(cr, 1.0)?;
+        cr.new_path();
+    }
     if settled {
         draw_settled_box_shell_cached(cr, b, material, view.high_contrast, p)?;
     } else {
@@ -2191,7 +2308,16 @@ pub fn draw_input(
                     let icon_y = lerp(-9.0, -15.0, b.box_t);
                     let label_y = lerp(16.5, 19.5, b.box_t);
                     let label_w = lerp(84.0, CELL_W - 20.0, b.box_t);
-                    draw_icon_plate(cr, &face.item, icon_y, plate, icon_size, p, alpha)?;
+                    draw_icon_plate_tinted(
+                        cr,
+                        &face.item,
+                        view.item_accent(face.item.icon),
+                        icon_y,
+                        plate,
+                        icon_size,
+                        p,
+                        alpha,
+                    )?;
                     draw_cached_centered_text(
                         cr,
                         &face.item.label,
@@ -2214,10 +2340,6 @@ pub fn draw_input(
     if chrome > 0.005 {
         let top = -b.height / 2.0;
         let x = -b.width / 2.0 + 20.0;
-
-        if !settled && !view.high_contrast {
-            draw_top_sheen(cr, b, p, chrome)?;
-        }
 
         let title = if input.title.is_empty() {
             view.title
@@ -2332,48 +2454,58 @@ pub fn draw_input(
             cr.stroke()?;
         }
 
-        // Recessed text entry capsule with accent focus ring.
+        // Flat recessed text entry field with crisp focus border.
         let (fx, fy, fw, fh) = if input.color.is_some() {
             b.color_hex_field_rect()
         } else {
             b.input_field_rect()
         };
-        rounded_rect(cr, fx - 1.2, fy - 1.2, fw + 2.4, fh + 2.4, 11.2);
-        color(cr, input.accent, 0.20 * chrome);
-        cr.set_line_width(2.2);
-        cr.stroke()?;
-
+        let has_error = input.error.as_deref().is_some_and(|e| !e.is_empty());
         rounded_rect(cr, fx, fy, fw, fh, 10.0);
-        let field_bg = LinearGradient::new(0.0, fy, 0.0, fy + fh);
-        field_bg.add_color_stop_rgba(
-            0.0,
-            p.capsule_bottom.0,
-            p.capsule_bottom.1,
-            p.capsule_bottom.2,
-            material.opacity(0.72, 0.86) * chrome,
+        color(
+            cr,
+            p.recessed_fill(),
+            material.opacity(0.68, 0.82) * chrome,
         );
-        field_bg.add_color_stop_rgba(
-            1.0,
-            p.capsule_top.0,
-            p.capsule_top.1,
-            p.capsule_top.2,
-            material.opacity(0.64, 0.78) * chrome,
-        );
-        cr.set_source(&field_bg)?;
         cr.fill_preserve()?;
-        cr.set_line_width(if view.high_contrast { 1.6 } else { 1.1 });
-        let field_border = lerp_rgb(p.capsule_border, input.accent, 0.58);
+        cr.set_line_width(if view.high_contrast || has_error { 1.6 } else { 1.1 });
+        let field_border = if has_error {
+            input.accent
+        } else {
+            lerp_rgb(p.capsule_border, input.accent, 0.58)
+        };
         color(
             cr,
             field_border,
-            (if view.high_contrast { 1.0 } else { 0.76 }) * chrome,
+            (if view.high_contrast || has_error {
+                0.96
+            } else {
+                0.76
+            }) * chrome,
         );
         cr.stroke()?;
 
-        // Text content, selection highlight, and cursor inside the input field.
+        if let Some(err_msg) = input.error.as_deref().filter(|e| !e.is_empty()) {
+            draw_cached_label(
+                cr,
+                err_msg,
+                11.5,
+                false,
+                fx + 4.0,
+                fy + fh + 11.0,
+                (fw - 8.0).max(24.0),
+                EllipsizeMode::End,
+                input.accent,
+                0.96 * chrome,
+            )?;
+        }
+
+        // Text content, selection highlight, placeholder, eye toggle, and cursor inside the input field.
         let pad_x = 12.0;
-        let avail_w = (fw - pad_x * 2.0).max(16.0);
-        let display_text = if input.password {
+        let show_eye = input.password && input.color.is_none();
+        let right_reserve = if show_eye { 36.0 } else { pad_x };
+        let avail_w = (fw - pad_x - right_reserve).max(16.0);
+        let display_text = if input.password && !input.reveal_password {
             "•".repeat(input.text.chars().count())
         } else {
             input.text.clone()
@@ -2420,6 +2552,15 @@ pub fn draw_input(
             cr.move_to(fx + pad_x - scroll_x, fy + (fh - f64::from(th)) * 0.5);
             pangocairo::functions::show_layout(cr, &text_lay);
             cr.new_path();
+        } else if !input.placeholder.is_empty() {
+            let ph_lay = text_layout(cr, &input.placeholder, 13.5, false);
+            ph_lay.set_ellipsize(EllipsizeMode::End);
+            ph_lay.set_width((avail_w * f64::from(SCALE)) as i32);
+            let (_, th) = ph_lay.pixel_size();
+            color(cr, p.text_suggestion, 0.65 * chrome);
+            cr.move_to(fx + pad_x, fy + (fh - f64::from(th)) * 0.5);
+            pangocairo::functions::show_layout(cr, &ph_lay);
+            cr.new_path();
         }
 
         // Caret bar.
@@ -2429,6 +2570,43 @@ pub fn draw_input(
         color(cr, input.accent, 0.95 * chrome);
         cr.fill()?;
         cr.restore()?;
+
+        if show_eye {
+            let (ex, ey, ew, eh) = b.input_eye_rect();
+            let ecx = ex + ew * 0.5;
+            let ecy = ey + eh * 0.5;
+            cr.save()?;
+            cr.translate(ecx, ecy);
+            cr.set_line_width(1.5);
+            cr.set_line_cap(LineCap::Round);
+            cr.set_line_join(LineJoin::Round);
+            color(
+                cr,
+                if input.reveal_password {
+                    input.accent
+                } else {
+                    p.text_suggestion
+                },
+                (if input.reveal_password { 0.95 } else { 0.78 }) * chrome,
+            );
+            // Eye almond outline
+            cr.new_path();
+            cr.move_to(-8.0, 0.0);
+            cr.curve_to(-4.5, -5.2, 4.5, -5.2, 8.0, 0.0);
+            cr.curve_to(4.5, 5.2, -4.5, 5.2, -8.0, 0.0);
+            cr.stroke()?;
+            // Pupil
+            cr.new_path();
+            cr.arc(0.0, 0.0, 2.2, 0.0, TAU);
+            cr.stroke()?;
+            if !input.reveal_password {
+                cr.new_path();
+                cr.move_to(-6.2, 5.2);
+                cr.line_to(6.2, -5.2);
+                cr.stroke()?;
+            }
+            cr.restore()?;
+        }
 
         if !settled {
             draw_soft_divider(
@@ -2475,29 +2653,294 @@ pub fn draw_input(
         let prev_tol = cr.tolerance();
         cr.set_tolerance(0.35);
         draw_outer_rim(cr, b, view.high_contrast, p)?;
-        if b.hole > 2.0 {
-            let hole_alpha = smoothstep(2.0, INNER * 0.65, b.hole);
-            let hole_rim = LinearGradient::new(0.0, -b.hole, 0.0, b.hole);
-            for (at, (r, g, blue), alpha) in [(0.0, p.rim_top, 0.70), (1.0, p.rim_bottom, 0.27)] {
-                hole_rim.add_color_stop_rgba(
-                    at,
-                    r,
-                    g,
-                    blue,
-                    hole_alpha * if view.high_contrast { 1.0 } else { alpha },
-                );
-            }
-            cr.new_path();
-            cr.arc(0.0, 0.0, b.hole, 0.0, TAU);
-            cr.close_path();
-            cr.set_source(&hole_rim)?;
-            cr.set_line_width(if view.high_contrast { 1.8 } else { 1.0 });
-            cr.stroke()?;
-        }
+        draw_hole_rim(cr, b.hole, view.high_contrast, p)?;
         cr.set_tolerance(prev_tol);
     }
 
-    let mask = if material == Material::Frosted {
+    let mask = if material.uses_compositor_blur() {
+        b.blur_region()?
+    } else {
+        Region::create()
+    };
+    if ring_chrome > 0.0
+        && (!view.title.is_empty() || !view.query.is_empty() || !view.status.is_empty())
+    {
+        let capsule_blur = (ring_chrome > 0.5).then_some(&mask);
+        draw_captions(cr, b.cx, b.cy, b.scale, view, capsule_blur, ring_chrome)?;
+    }
+    cr.restore()?;
+    Ok(mask)
+}
+
+pub fn draw_slider(
+    cr: &Context,
+    b: Bounds,
+    view: &View<'_>,
+    slider: &SliderState,
+) -> Result<Region, cairo::Error> {
+    if b.scale <= 0.0 {
+        return Ok(Region::create());
+    }
+    let p = view.palette;
+    let material = Material::for_view(view);
+    let settled = b.t >= 0.9999 && b.hole == 0.0 && b.input_t >= 0.9999;
+    cr.save()?;
+    cr.translate(b.cx, b.cy);
+    cr.scale(b.scale, b.scale);
+
+    if material.uses_backdrop()
+        && let Some(bd) = view.backdrop
+    {
+        b.path(cr);
+        bd.paint_clipped(cr, 1.0)?;
+        cr.new_path();
+    }
+    if settled {
+        draw_settled_box_shell_cached(cr, b, material, view.high_contrast, p)?;
+    } else {
+        draw_box_shadow(cr, b, p, true)?;
+        let prev_tol = cr.tolerance();
+        cr.set_tolerance(0.35);
+        draw_box_glass(cr, b, material, p)?;
+        cr.set_tolerance(prev_tol);
+    }
+
+    let ring_chrome = (1.0 - b.t / 0.28).clamp(0.0, 1.0);
+    if ring_chrome > 0.0 {
+        cr.save()?;
+        b.path(cr);
+        cr.clip();
+        for sector_view in view.motion.sectors() {
+            if !sector_view.slot.born_in_box() {
+                draw_sector_chrome(cr, &sector_view, view, p, ring_chrome)?;
+            }
+        }
+        cr.restore()?;
+    }
+
+    let chrome = smoothstep(0.28, 0.92, b.input_t);
+    if chrome > 0.005 {
+        let top = -b.height * 0.5;
+        let x = -b.width * 0.5 + 20.0;
+
+        draw_cached_label(
+            cr,
+            slider.field.label(),
+            15.5,
+            true,
+            x,
+            top + 23.0,
+            (b.width - 112.0).max(40.0),
+            EllipsizeMode::End,
+            p.text_primary,
+            chrome,
+        )?;
+
+        // Live percentage pill in header
+        let pill_w = 58.0;
+        let pill_h = 24.0;
+        let px = b.width * 0.5 - pill_w - 20.0;
+        let py = top + 11.0;
+        rounded_rect(cr, px, py, pill_w, pill_h, pill_h * 0.5);
+        color(
+            cr,
+            slider.accent,
+            (if slider.dragging { 0.28 } else { 0.18 }) * chrome,
+        );
+        cr.fill_preserve()?;
+        cr.set_line_width(1.0);
+        color(
+            cr,
+            slider.accent,
+            (if slider.dragging { 0.78 } else { 0.52 }) * chrome,
+        );
+        cr.stroke()?;
+        let pct_text = format!("{}%", slider.value);
+        draw_cached_centered_text(
+            cr,
+            &pct_text,
+            12.5,
+            true,
+            (px + pill_w * 0.5, py + pill_h * 0.5),
+            pill_w - 6.0,
+            p.text_primary,
+            p.text_shadow,
+            chrome,
+        )?;
+
+        if !settled {
+            draw_soft_divider(
+                cr,
+                b.width,
+                b.grid_top() - 4.0,
+                p.divider,
+                (if view.high_contrast { 0.45 } else { 0.14 }) * chrome,
+            )?;
+        }
+
+        let (tx, ty, tw, th) = b.slider_track_rect();
+        let track_r = th * 0.5;
+        let track_shift = slider.overshoot * 0.35;
+        let track_x = tx + track_shift;
+        let frac = (slider.visual_value / 100.0).clamp(0.0, 1.0);
+        let thumb_x = tx + frac * tw + slider.overshoot;
+        let thumb_y = ty + th * 0.5;
+
+        // Recessed track well (stays legible even at 100% translucency)
+        rounded_rect(cr, track_x, ty, tw, th, track_r);
+        color(
+            cr,
+            p.recessed_fill(),
+            material.control_opacity(0.36, 0.80) * chrome,
+        );
+        cr.fill_preserve()?;
+        cr.set_line_width(if view.high_contrast { 1.4 } else { 1.0 });
+        color(
+            cr,
+            p.capsule_border,
+            (if view.high_contrast { 0.90 } else { 0.42 }) * chrome,
+        );
+        cr.stroke()?;
+
+        // Flat filled accent progress bar up to thumb center
+        let fill_w = (thumb_x - track_x).clamp(0.0, tw);
+        if fill_w > 1.0 {
+            rounded_rect(cr, track_x, ty, fill_w.max(th), th, track_r);
+            color(cr, slider.accent, 0.90 * chrome);
+            cr.fill()?;
+        }
+
+        // Subtle 0/25/50/75/100% tick detents underneath track
+        let tick_top = ty + th + 9.0;
+        for step in 0..=4 {
+            let t = f64::from(step) * 0.25;
+            let tick_x = track_x + t * tw;
+            let h = if step == 0 || step == 4 { 5.5 } else { 4.0 };
+            let a = if step == 0 || step == 4 { 0.44 } else { 0.28 };
+            cr.new_path();
+            cr.move_to(tick_x, tick_top);
+            cr.line_to(tick_x, tick_top + h);
+            cr.set_line_width(1.2);
+            cr.set_line_cap(LineCap::Round);
+            color(cr, p.divider, a * chrome);
+            cr.stroke()?;
+        }
+
+        // Wayfinding endpoint labels + optional override context hint
+        let lbl_y = tick_top + 16.0;
+        draw_cached_label(
+            cr,
+            slider.field.min_label(),
+            10.5,
+            false,
+            track_x,
+            lbl_y,
+            120.0,
+            EllipsizeMode::End,
+            p.text_suggestion,
+            0.90 * chrome,
+        )?;
+        let max_lay = text_layout(cr, slider.field.max_label(), 10.5, false);
+        max_lay.set_ellipsize(EllipsizeMode::End);
+        max_lay.set_alignment(Alignment::Right);
+        max_lay.set_width((120.0 * f64::from(SCALE)) as i32);
+        let (_, max_h) = max_lay.pixel_size();
+        cr.move_to(track_x + tw - 120.0, lbl_y - f64::from(max_h) * 0.5);
+        color(cr, p.text_suggestion, 0.90 * chrome);
+        pangocairo::functions::show_layout(cr, &max_lay);
+        cr.new_path();
+
+        let hint = if view.high_contrast {
+            Some("High Contrast active")
+        } else if slider.field == SliderField::Blur && view.translucency == 0 {
+            Some("Translucency is 0%")
+        } else if slider.field == SliderField::Blur
+            && view.backdrop.is_none()
+            && view.blur_available
+        {
+            Some("Compositor blur (on/off)")
+        } else {
+            None
+        };
+        if let Some(hint_str) = hint {
+            draw_cached_centered_text(
+                cr,
+                hint_str,
+                10.5,
+                true,
+                (track_x + tw * 0.5, lbl_y),
+                (tw - 190.0).max(40.0),
+                slider.accent,
+                p.text_shadow,
+                0.92 * chrome,
+            )?;
+        }
+
+        // Tactile physical thumb knob with crisp border + scale feedback (no glow halo)
+        let knob_r = 9.0 * slider.thumb_scale;
+        cr.new_path();
+        cr.arc(thumb_x, thumb_y + 1.5, knob_r + 1.5, 0.0, TAU);
+        color(cr, p.shadow, 0.45 * chrome);
+        cr.fill()?;
+
+        cr.new_path();
+        cr.arc(thumb_x, thumb_y, knob_r, 0.0, TAU);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.98 * chrome);
+        cr.fill_preserve()?;
+        cr.set_line_width(if slider.dragging { 2.0 } else { 1.6 });
+        color(cr, slider.accent, 0.96 * chrome);
+        cr.stroke()?;
+
+        if !settled {
+            draw_soft_divider(
+                cr,
+                b.width,
+                b.height * 0.5 - b.footer + 2.0,
+                p.divider,
+                (if view.high_contrast { 0.40 } else { 0.11 }) * chrome,
+            )?;
+        }
+
+        let [done_rect, cancel_rect] = b.input_button_rects();
+        draw_input_button(
+            cr,
+            done_rect,
+            "Done",
+            slider.shortcuts.then_some("1"),
+            true,
+            view.motion.input_button_focus(0),
+            slider.selected_button == Some(0),
+            slider.pressed_button == Some(0),
+            slider.accent,
+            view.high_contrast,
+            p,
+            chrome,
+        )?;
+        draw_input_button(
+            cr,
+            cancel_rect,
+            "Cancel",
+            slider.shortcuts.then_some("2"),
+            false,
+            view.motion.input_button_focus(1),
+            slider.selected_button == Some(1),
+            slider.pressed_button == Some(1),
+            slider.accent,
+            view.high_contrast,
+            p,
+            chrome,
+        )?;
+    }
+
+    if !settled {
+        let prev_tol = cr.tolerance();
+        cr.set_tolerance(0.35);
+        draw_outer_rim(cr, b, view.high_contrast, p)?;
+        draw_hole_rim(cr, b.hole, view.high_contrast, p)?;
+        cr.set_tolerance(prev_tol);
+    }
+
+    let mask = if material.uses_compositor_blur() {
         b.blur_region()?
     } else {
         Region::create()
@@ -2608,7 +3051,10 @@ mod tests {
                 page: None,
                 high_contrast: true,
                 solid: true,
+                translucency: 60,
+                blur: 20,
                 blur_available: false,
+                backdrop: None,
                 loading_accent: None,
             };
             draw(
@@ -2704,7 +3150,10 @@ mod tests {
                 page: None,
                 high_contrast: true,
                 solid: false,
+                translucency: 60,
+                blur: 20,
                 blur_available: true,
+                backdrop: None,
                 loading_accent: None,
             };
             draw(&cr, bounds, &view, &grid).unwrap();
@@ -2786,7 +3235,10 @@ mod tests {
             page: None,
             high_contrast: false,
             solid: true,
+            translucency: 60,
+            blur: 20,
             blur_available: false,
+            backdrop: None,
             loading_accent: None,
         };
         let grid = GridState {
@@ -2857,8 +3309,8 @@ mod tests {
         };
 
         let base = Palette::default();
-        let (center_frosted, edge_no_query) = sample(false, Material::Frosted, false, &base);
-        let (center_solid, edge_with_query) = sample(true, Material::Solid, false, &base);
+        let (center_frosted, edge_no_query) = sample(false, Material::frosted(), false, &base);
+        let (center_solid, edge_with_query) = sample(true, Material::solid(), false, &base);
         assert!(center_solid[3] > center_frosted[3]);
         // With query=true the box is taller, so the pixel near its top edge is opaque; without query it's outside the box (shadow only).
         assert!(edge_with_query[3] > edge_no_query[3] + 100);
@@ -2867,7 +3319,7 @@ mod tests {
         blue.ring_top = (0.05, 0.10, 0.90);
         blue.ring_mid = (0.05, 0.10, 0.90);
         blue.ring_bottom = (0.05, 0.10, 0.90);
-        let (center_blue, _) = sample(true, Material::Solid, false, &blue);
+        let (center_blue, _) = sample(true, Material::solid(), false, &blue);
         // Cairo ARGB32 on little-endian stores [B, G, R, A].
         assert!(center_blue[0] > center_solid[0] + 50);
     }
@@ -2881,8 +3333,11 @@ mod tests {
 
         let input = InputState {
             title: "Adapter Name".into(),
+            placeholder: String::new(),
             text: "testhost".into(),
+            error: Some("Enter a valid adapter name".into()),
             password: false,
+            reveal_password: false,
             cursor: 8,
             selection: Some((0, 4)),
             selected_button: Some(0),
@@ -2912,7 +3367,10 @@ mod tests {
                 page: None,
                 high_contrast: false,
                 solid: false,
+                translucency: 60,
+                blur: 20,
                 blur_available: true,
+                backdrop: None,
                 loading_accent: None,
             };
             let region = draw_input(&cr, bounds, &view, &input).unwrap();
@@ -2991,7 +3449,10 @@ mod tests {
                 page: None,
                 high_contrast: false,
                 solid: false,
+                translucency: 60,
+                blur: 20,
                 blur_available: true,
+                backdrop: None,
                 loading_accent: None,
             };
             let region = draw_list(&cr, bounds, &view, &list).unwrap();
@@ -3106,7 +3567,10 @@ mod tests {
                 page: None,
                 high_contrast: false,
                 solid: true,
+                translucency: 60,
+                blur: 20,
                 blur_available: false,
+                backdrop: None,
                 loading_accent: None,
             };
             draw(&cr, bounds, &view, &grid).unwrap();
@@ -3148,8 +3612,11 @@ mod tests {
         );
         let input = InputState {
             title: "Ring Top".into(),
+            placeholder: String::new(),
             text: "#422614".into(),
+            error: None,
             password: false,
+            reveal_password: false,
             cursor: 7,
             selection: None,
             selected_button: None,
@@ -3172,7 +3639,10 @@ mod tests {
             page: None,
             high_contrast: false,
             solid: false,
+            translucency: 60,
+            blur: 20,
             blur_available: true,
+            backdrop: None,
             loading_accent: None,
         };
         let region = draw_input(&cr, bounds, &view, &input).unwrap();
@@ -3269,7 +3739,7 @@ mod tests {
             {
                 let cr = Context::new(&surf).unwrap();
                 cr.translate(b.cx, b.cy);
-                draw_settled_box_shell_cached(&cr, b, Material::Solid, false, &palette).unwrap();
+                draw_settled_box_shell_cached(&cr, b, Material::solid(), false, &palette).unwrap();
             }
             let stride = surf.stride() as usize;
             let data = surf.data().unwrap();
@@ -3391,7 +3861,10 @@ mod tests {
                 page: None,
                 high_contrast: false,
                 solid: false,
+                translucency: 60,
+                blur: 20,
                 blur_available: true,
+                backdrop: None,
                 loading_accent: None,
             };
             draw(&cr, bounds, &view, &grid).unwrap();
@@ -3411,8 +3884,11 @@ mod tests {
         );
         let input = InputState {
             title: "Ring Top".into(),
+            placeholder: String::new(),
             text: "#422614".into(),
+            error: None,
             password: false,
+            reveal_password: false,
             cursor: 7,
             selection: None,
             selected_button: Some(0),
@@ -3442,11 +3918,63 @@ mod tests {
                 page: None,
                 high_contrast: false,
                 solid: false,
+                translucency: 60,
+                blur: 20,
                 blur_available: true,
+                backdrop: None,
                 loading_accent: None,
             };
             draw_input(&cr, ibounds, &view, &input).unwrap();
         }
         check_pixels_in_damage(&mut isurf, ibounds.damage_rect(), "color picker 1.5x mid");
+    }
+
+    #[test]
+    fn slider_modal_renders_hits_track_and_springs_cleanly() {
+        let palette = Palette::default();
+        let mut s = SliderState::new(SliderField::Translucency, 60, true, palette.accent_custom);
+        assert!(s.step_by(10, false));
+        assert_eq!(s.value, 70);
+        assert!(s.is_animating());
+        for _ in 0..60 {
+            s.step(1.0 / 60.0, false);
+        }
+        assert!((s.visual_value - 70.0).abs() < 0.05);
+
+        let mut motion = Motion::default();
+        motion.update(items(5), None, false);
+        motion.set_input(true);
+        motion.advance(5.0);
+        let bounds = Bounds::new_with_input_height(
+            (800.0, 600.0),
+            (400.0, 300.0),
+            false,
+            &motion,
+            SLIDER_INPUT_H,
+        );
+        let surface = ImageSurface::create(Format::ARgb32, 800, 600).unwrap();
+        let cr = Context::new(&surface).unwrap();
+        let view = View {
+            motion: &motion,
+            palette: &palette,
+            count: 0,
+            pressed: None,
+            title: "Appearance",
+            query: "",
+            suggestion: "",
+            status: "",
+            page: None,
+            high_contrast: false,
+            solid: false,
+            translucency: 70,
+            blur: 20,
+            blur_available: true,
+            backdrop: None,
+            loading_accent: None,
+        };
+        let mask = draw_slider(&cr, bounds, &view, &s).unwrap();
+        assert!(!mask.is_empty());
+        let (tx, ty, tw, th) = bounds.slider_track_rect();
+        assert!(bounds.hit_slider_track((400.0 + tx + tw * 0.5, 300.0 + ty + th * 0.5)));
     }
 }

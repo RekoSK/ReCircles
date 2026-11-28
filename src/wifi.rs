@@ -104,6 +104,10 @@ pub enum WifiView {
         saved_uuid: Option<String>,
         saved_name: Option<String>,
     },
+    ConfirmForget {
+        uuid: String,
+        name: String,
+    },
 }
 
 impl WifiView {
@@ -121,6 +125,7 @@ impl WifiView {
                     saved_name.clone().unwrap_or_else(|| "Network".into())
                 }
             }
+            Self::ConfirmForget { .. } => "Forget Network?".into(),
         }
     }
 }
@@ -128,6 +133,7 @@ impl WifiView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WifiAction {
     OpenView(WifiView),
+    GoBack,
     ToggleRadio(bool),
     Rescan,
     Connect(WifiNetwork),
@@ -176,6 +182,27 @@ pub fn build_items(state: &WifiState, view: &WifiView) -> Vec<WifiItem> {
             saved_uuid,
             saved_name,
         } => build_network_items(state, ssid, saved_uuid.as_deref(), saved_name.as_deref()),
+        WifiView::ConfirmForget { uuid, name } => vec![
+            WifiItem {
+                label: "Forget Network".into(),
+                detail: format!("Permanently delete saved profile for {name}"),
+                icon: Icon::Forget,
+                active: false,
+                action: WifiAction::Forget {
+                    uuid: uuid.clone(),
+                    name: name.clone(),
+                },
+                secondary_action: None,
+            },
+            WifiItem {
+                label: "Cancel".into(),
+                detail: format!("Keep saved profile for {name}"),
+                icon: Icon::Disconnect,
+                active: false,
+                action: WifiAction::GoBack,
+                secondary_action: None,
+            },
+        ],
     }
 }
 
@@ -183,9 +210,9 @@ pub fn idle_status(state: &WifiState, view: &WifiView) -> String {
     match view {
         WifiView::Root => {
             if !state.adapter_available {
-                "No Wi-Fi adapter found".into()
+                "No Wi-Fi adapter found · Press Esc to go back".into()
             } else if !state.enabled {
-                "Wi-Fi is turned off".into()
+                "Wi-Fi is off · Select Turn Wi-Fi On".into()
             } else if let Some(net) = state.connected_network() {
                 format!("Connected to {} · Right-click to manage", net.ssid)
             } else if let Some(conn) = &state.active_connection {
@@ -198,16 +225,16 @@ pub fn idle_status(state: &WifiState, view: &WifiView) -> String {
         }
         WifiView::Settings => {
             if !state.adapter_available {
-                "No Wi-Fi adapter found".into()
+                "No Wi-Fi adapter found · Press Esc to go back".into()
             } else if state.enabled {
                 "Wi-Fi is on · Manage radio and profiles".into()
             } else {
-                "Wi-Fi is off".into()
+                "Wi-Fi is off · Select Wi-Fi: Off to enable".into()
             }
         }
         WifiView::Saved => {
             if state.saved.is_empty() {
-                "No saved Wi-Fi networks".into()
+                "No saved networks · Connect to a network or press Esc".into()
             } else {
                 "Click to manage or connect".into()
             }
@@ -231,8 +258,11 @@ pub fn idle_status(state: &WifiState, view: &WifiView) -> String {
                 }
                 parts.join(" · ")
             } else {
-                "Manage network".into()
+                "Manage network · Press Esc to go back".into()
             }
+        }
+        WifiView::ConfirmForget { name, .. } => {
+            format!("Delete saved Wi-Fi credentials for {name}?")
         }
     }
 }
@@ -553,10 +583,10 @@ fn build_network_items(
             detail: format!("Delete saved profile for {}", saved.name),
             icon: Icon::Forget,
             active: false,
-            action: WifiAction::Forget {
+            action: WifiAction::OpenView(WifiView::ConfirmForget {
                 uuid: saved.uuid.clone(),
                 name: saved.name.clone(),
-            },
+            }),
             secondary_action: None,
         });
     }

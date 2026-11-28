@@ -1,5 +1,7 @@
 //! The ring uses logical pixels. Rendering and input share the same center,
 //! scale and clockwise sector boundaries, including during the opening spring.
+use crate::blur::BlurredBackdrop;
+use crate::config::KeybindsConfig;
 use crate::motion::{LoadingPose, Motion};
 pub mod explorer;
 use std::cell::RefCell;
@@ -8,14 +10,14 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::sync::LazyLock;
 
 use gtk::cairo::{
-    self, Context, FillRule, Format, ImageSurface, LineCap, LineJoin, LinearGradient, Matrix,
-    RadialGradient, RectangleInt, Region,
+    self, Context, FillRule, Format, ImageSurface, LineCap, LineJoin, Matrix, RectangleInt, Region,
 };
 use gtk::gdk::prelude::GdkContextExt;
 use gtk::gdk_pixbuf::Pixbuf;
 use gtk::glib::{self, object::ObjectType, prelude::ObjectExt};
 use gtk::pango::{
-    Alignment, AttrColor, AttrList, EllipsizeMode, FontDescription, SCALE, Weight, WrapMode,
+    Alignment, AttrColor, AttrFontFeatures, AttrList, EllipsizeMode, FontDescription, SCALE,
+    Weight, WrapMode,
 };
 
 const OUTER: f64 = 172.0;
@@ -36,6 +38,8 @@ pub enum Icon {
     Windows,
     Wifi,
     Bluetooth,
+    Clipboard,
+    Image,
     CustomMenu,
     Folder,
     Home,
@@ -61,6 +65,9 @@ pub enum Icon {
     Palette,
     Keyboard,
     Appearance,
+    Material,
+    Blur,
+    Scale,
     MoveUp,
     MoveDown,
     Reset,
@@ -98,6 +105,7 @@ pub struct Palette {
     pub accent_windows: Rgb,
     pub accent_wifi: Rgb,
     pub accent_bluetooth: Rgb,
+    pub accent_clipboard: Rgb,
     pub accent_custom: Rgb,
     pub accent_action: Rgb,
 }
@@ -124,6 +132,7 @@ impl Default for Palette {
             accent_windows: (1.0, 0.48, 0.34),
             accent_wifi: (0.36, 0.84, 0.70),
             accent_bluetooth: (0.42, 0.66, 1.0),
+            accent_clipboard: (0.98, 0.68, 0.54),
             accent_custom: (1.0, 0.72, 0.42),
             accent_action: (0.98, 0.56, 0.36),
         }
@@ -131,6 +140,30 @@ impl Default for Palette {
 }
 
 impl Palette {
+    pub(crate) fn ring_fill(&self) -> Rgb {
+        lerp_rgb(lerp_rgb(self.ring_top, self.ring_bottom, 0.5), self.ring_mid, 0.5)
+    }
+
+    pub(crate) fn rim_stroke(&self) -> Rgb {
+        lerp_rgb(self.rim_top, self.rim_bottom, 0.45)
+    }
+
+    pub(crate) fn capsule_fill(&self) -> Rgb {
+        lerp_rgb(
+            self.ring_fill(),
+            lerp_rgb(self.capsule_top, self.capsule_bottom, 0.5),
+            0.5,
+        )
+    }
+
+    pub(crate) fn recessed_fill(&self) -> Rgb {
+        lerp_rgb(self.capsule_bottom, self.capsule_top, 0.35)
+    }
+
+    pub(crate) fn capsule_rim(&self) -> Rgb {
+        lerp_rgb(self.capsule_border, self.rim_stroke(), 0.35)
+    }
+
     fn accent(&self, icon: Icon) -> Rgb {
         match icon {
             Icon::Files | Icon::Folder | Icon::Home | Icon::File => self.accent_files,
@@ -146,6 +179,7 @@ impl Palette {
             | Icon::BluetoothDevice
             | Icon::BluetoothConnected
             | Icon::BluetoothOff => self.accent_bluetooth,
+            Icon::Clipboard | Icon::Image => self.accent_clipboard,
             Icon::CustomMenu
             | Icon::Submenu
             | Icon::Settings
@@ -154,6 +188,9 @@ impl Palette {
             | Icon::Palette
             | Icon::Keyboard
             | Icon::Appearance
+            | Icon::Material
+            | Icon::Blur
+            | Icon::Scale
             | Icon::MoveUp
             | Icon::MoveDown => self.accent_custom,
             Icon::Action | Icon::ToggleOff | Icon::Reset => self.accent_action,
@@ -179,8 +216,25 @@ pub struct View<'a> {
     pub page: Option<(usize, usize)>,
     pub high_contrast: bool,
     pub solid: bool,
+    pub translucency: u8,
+    pub blur: u8,
     pub blur_available: bool,
+    pub backdrop: Option<&'a BlurredBackdrop>,
     pub loading_accent: Option<Rgb>,
+}
+
+impl View<'_> {
+    pub(crate) fn item_accent(&self, icon: Icon) -> Rgb {
+        if let Icon::ColorSwatch(r, g, b) = icon {
+            return (
+                f64::from(r) / 255.0,
+                f64::from(g) / 255.0,
+                f64::from(b) / 255.0,
+            );
+        }
+        self.loading_accent
+            .unwrap_or_else(|| self.palette.accent(icon))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -191,10 +245,25 @@ pub struct Geometry {
 }
 
 impl Geometry {
+    #[cfg(test)]
     pub fn new(width: f64, height: f64, anchor_x: f64, anchor_y: f64) -> Self {
-        let scale = (width / (2.0 * SIDE))
-            .min(height / (TOP + BOTTOM))
-            .clamp(0.0, 1.0);
+        Self::new_scaled(width, height, anchor_x, anchor_y, 1.0)
+    }
+
+    pub fn new_scaled(
+        width: f64,
+        height: f64,
+        anchor_x: f64,
+        anchor_y: f64,
+        ui_scale: f64,
+    ) -> Self {
+        let user_scale = if ui_scale.is_finite() {
+            ui_scale.clamp(0.6, 2.0)
+        } else {
+            1.0
+        };
+        let fit = (width / (2.0 * SIDE)).min(height / (TOP + BOTTOM));
+        let scale = fit.min(user_scale).max(0.0);
         // min/max tolerate the subpixel rounding of a perfectly fitted surface.
         Self {
             center_x: anchor_x.max(SIDE * scale).min(width - SIDE * scale),
@@ -341,29 +410,154 @@ fn capsule_region(cx: f64, cy: f64, width: f64, height: f64) -> Region {
     Region::create_rectangles(&rows)
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Hash)]
-enum Material {
-    Frosted,
-    Translucent,
-    Solid,
+#[derive(Clone, Copy, Eq, PartialEq, Hash, Debug)]
+struct Material {
+    /// 0 = solid opaque, 100 = pure clear glass.
+    translucency: u8,
+    /// 0 = unblurred, 1..=100 = blurred (backdrop or compositor).
+    blur_pct: u8,
+    /// True when software/screencopy blurred backdrop is painted beneath the glass.
+    has_backdrop: bool,
+    /// True when Wayland `ext_background_effect_v1` compositor blur is used instead.
+    compositor_blur: bool,
+    high_contrast: bool,
 }
 
 impl Material {
     fn for_view(view: &View<'_>) -> Self {
-        if view.solid || view.high_contrast {
-            Self::Solid
-        } else if view.blur_available {
-            Self::Frosted
+        if view.solid || view.high_contrast || view.translucency == 0 {
+            Self {
+                translucency: 0,
+                blur_pct: 0,
+                has_backdrop: false,
+                compositor_blur: false,
+                high_contrast: view.high_contrast,
+            }
         } else {
-            Self::Translucent
+            let translucency = view.translucency.min(100);
+            let blur_pct = view.blur.min(100);
+            let has_backdrop = blur_pct > 0 && view.backdrop.is_some();
+            let compositor_blur = blur_pct > 0 && !has_backdrop && view.blur_available;
+            Self {
+                translucency,
+                blur_pct,
+                has_backdrop,
+                compositor_blur,
+                high_contrast: false,
+            }
         }
     }
 
+    #[cfg(test)]
+    fn frosted() -> Self {
+        Self {
+            translucency: crate::config::DEFAULT_TRANSLUCENCY,
+            blur_pct: crate::config::DEFAULT_BLUR,
+            has_backdrop: false,
+            compositor_blur: true,
+            high_contrast: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn translucent() -> Self {
+        Self {
+            translucency: crate::config::DEFAULT_TRANSLUCENCY,
+            blur_pct: 0,
+            has_backdrop: false,
+            compositor_blur: false,
+            high_contrast: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn solid() -> Self {
+        Self {
+            translucency: 0,
+            blur_pct: 0,
+            has_backdrop: false,
+            compositor_blur: false,
+            high_contrast: false,
+        }
+    }
+
+    fn is_solid(self) -> bool {
+        self.high_contrast || self.translucency == 0
+    }
+
+    fn uses_backdrop(self) -> bool {
+        self.has_backdrop && self.blur_pct > 0 && !self.is_solid()
+    }
+
+    fn uses_compositor_blur(self) -> bool {
+        self.compositor_blur && self.blur_pct > 0 && !self.is_solid()
+    }
+
+    fn uses_any_blur(self) -> bool {
+        self.uses_backdrop() || self.uses_compositor_blur()
+    }
+
+    fn translucency_f(self) -> f64 {
+        f64::from(self.translucency.min(100)) / 100.0
+    }
+
+    /// Continuous glass opacity for the ring and floating capsules:
+    /// 1.0 at 0% translucency (solid), exact classic frosted/translucent alpha at default 60%,
+    /// and 0.0 at 100% (pure clear glass).
+    fn ring_opacity(self, weight: f64) -> f64 {
+        let frosted = (0.595 * weight).clamp(0.0, 1.0);
+        let translucent = (0.70 * weight).clamp(0.0, 1.0);
+        self.opacity(frosted, translucent)
+    }
+
+    /// Slightly thicker glass tint for larger panels (grid, list, input, slider),
+    /// smoothly spanning 1.0 at 0% translucency to 0.0 at 100%.
+    fn panel_opacity(self, morph_t: f64, ring_weight: f64, panel_weight: f64) -> f64 {
+        let t = morph_t.clamp(0.0, 1.0);
+        let ring_f = (0.595 * ring_weight).clamp(0.0, 1.0);
+        let ring_tr = (0.70 * ring_weight).clamp(0.0, 1.0);
+        let box_f = (0.75 * panel_weight).clamp(0.0, 1.0);
+        let box_tr = (0.88 * panel_weight).clamp(0.0, 1.0);
+        let frosted = ring_f + (box_f - ring_f) * t;
+        let translucent = ring_tr + (box_tr - ring_tr) * t;
+        self.opacity(frosted, translucent)
+    }
+
+    /// Recessed interactive controls (search bar, text inputs, slider track) keep a
+    /// soft glass floor even at 100% translucency so controls always remain legible.
+    fn control_opacity(self, floor: f64, ceiling: f64) -> f64 {
+        if self.is_solid() {
+            return ceiling;
+        }
+        let base = (1.0 - self.translucency_f()).clamp(0.0, 1.0);
+        floor + (ceiling - floor) * base
+    }
+
+    /// Heavier material opacity for 3D side walls and Help overlay.
+    fn heavy_opacity(self, floor: f64) -> f64 {
+        if self.is_solid() {
+            return 1.0;
+        }
+        let base = (1.0 - self.translucency_f()).clamp(0.0, 1.0);
+        floor + (1.0 - floor) * base.powf(0.75)
+    }
+
     fn opacity(self, frosted: f64, translucent: f64) -> f64 {
-        match self {
-            Self::Frosted => frosted,
-            Self::Translucent => translucent,
-            Self::Solid => 1.0,
+        if self.is_solid() {
+            return 1.0;
+        }
+        let blur_blend = if self.uses_any_blur() {
+            (f64::from(self.blur_pct) / 15.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let target = translucent + (frosted - translucent) * blur_blend;
+        // At default 60% translucency (base=0.40), scale smoothly from 0.0 (100%) to 1.0 (0%).
+        let base = (1.0 - self.translucency_f()).clamp(0.0, 1.0);
+        if base <= 0.40 {
+            target * (base / 0.40)
+        } else {
+            target + (1.0 - target) * ((base - 0.40) / 0.60)
         }
     }
 }
@@ -608,6 +802,54 @@ fn glyph(cr: &Context, icon: Icon) -> Result<(), cairo::Error> {
                 cr.line_to(12.0 + a.cos() * 9.4, 12.0 + a.sin() * 9.4);
             }
         }
+        Icon::Material => {
+            // Overlapping translucent glass panes.
+            rounded_rect(cr, 3.6, 4.4, 11.4, 11.4, 2.8);
+            rounded_rect(cr, 9.0, 8.6, 11.4, 11.4, 2.8);
+        }
+        Icon::Blur => {
+            // Water/frost droplet with soft inner highlight arc.
+            cr.move_to(12.0, 3.2);
+            cr.curve_to(16.6, 8.6, 18.8, 11.8, 18.8, 14.6);
+            cr.arc(12.0, 14.6, 6.8, 0.0, PI);
+            cr.curve_to(5.2, 11.8, 7.4, 8.6, 12.0, 3.2);
+            cr.close_path();
+            cr.new_sub_path();
+            cr.arc(12.0, 14.6, 3.6, 0.45, PI - 0.85);
+        }
+        Icon::Scale => {
+            // Diagonal expand/resize arrows.
+            cr.move_to(14.5, 4.5);
+            cr.line_to(19.5, 4.5);
+            cr.line_to(19.5, 9.5);
+            cr.move_to(19.5, 4.5);
+            cr.line_to(13.2, 10.8);
+            cr.move_to(9.5, 19.5);
+            cr.line_to(4.5, 19.5);
+            cr.line_to(4.5, 14.5);
+            cr.move_to(4.5, 19.5);
+            cr.line_to(10.8, 13.2);
+        }
+        Icon::Clipboard => {
+            // Clipboard board with top clip and 2 text lines.
+            rounded_rect(cr, 5.0, 5.2, 14.0, 16.0, 2.4);
+            rounded_rect(cr, 8.6, 2.8, 6.8, 3.8, 1.4);
+            cr.move_to(8.2, 11.4);
+            cr.line_to(15.8, 11.4);
+            cr.move_to(8.2, 15.2);
+            cr.line_to(13.8, 15.2);
+        }
+        Icon::Image => {
+            // Framed picture with mountain ridge & sun dot.
+            rounded_rect(cr, 3.4, 4.4, 17.2, 15.2, 2.6);
+            cr.new_sub_path();
+            cr.arc(8.4, 9.0, 1.5, 0.0, TAU);
+            cr.move_to(4.2, 17.4);
+            cr.line_to(9.8, 12.0);
+            cr.line_to(13.2, 15.2);
+            cr.line_to(15.6, 12.8);
+            cr.line_to(19.8, 17.4);
+        }
         Icon::MoveUp => {
             cr.move_to(12.0, 18.5);
             cr.line_to(12.0, 5.8);
@@ -637,10 +879,40 @@ fn glyph(cr: &Context, icon: Icon) -> Result<(), cairo::Error> {
     cr.stroke()
 }
 
+thread_local! {
+    static CUSTOM_FONT_FAMILY: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+pub fn set_font_family(family: &str) {
+    CUSTOM_FONT_FAMILY.with(|slot| {
+        let mut s = slot.borrow_mut();
+        s.clear();
+        s.push_str(family.trim());
+    });
+}
+
+fn active_font_family() -> String {
+    CUSTOM_FONT_FAMILY.with(|slot| {
+        let s = slot.borrow();
+        if s.is_empty() {
+            "Sans".to_owned()
+        } else {
+            s.clone()
+        }
+    })
+}
+
+fn default_text_attrs() -> AttrList {
+    let attrs = AttrList::new();
+    attrs.insert(AttrFontFeatures::new("tnum=1"));
+    attrs
+}
+
 fn text_layout(cr: &Context, text: &str, size: f64, bold: bool) -> gtk::pango::Layout {
     let layout = pangocairo::functions::create_layout(cr);
     let mut font = FontDescription::new();
-    font.set_family("Sans");
+    let family = active_font_family();
+    font.set_family(&family);
     font.set_weight(if bold {
         Weight::Semibold
     } else {
@@ -649,6 +921,7 @@ fn text_layout(cr: &Context, text: &str, size: f64, bold: bool) -> gtk::pango::L
     font.set_absolute_size(size * f64::from(SCALE));
     layout.set_font_description(Some(&font));
     layout.set_single_paragraph_mode(true);
+    layout.set_attributes(Some(&default_text_attrs()));
     layout.set_text(text);
     layout
 }
@@ -692,7 +965,7 @@ fn add_suggestion(layout: &gtk::pango::Layout, text: &str, suffix: &str, palette
         return;
     }
     layout.set_text(&format!("{text}{suffix}"));
-    let attrs = AttrList::new();
+    let attrs = default_text_attrs();
     let (r, g, b) = palette.text_suggestion;
     let mut ghost = AttrColor::new_foreground(
         (r * 65_535.0).round() as u16,
@@ -720,12 +993,12 @@ fn capsule(
     add_suggestion(&layout, text, suffix, palette);
     let (text_width, _) = layout.pixel_size();
     let h = if is_query { 32.0 } else { 26.0 };
-    let w = (f64::from(text_width) + 26.0).clamp(h, max_w);
+    let w = (f64::from(text_width) + 28.0).clamp(h, max_w);
     let left = -w / 2.0;
     let top = y - h / 2.0;
     let radius = h / 2.0;
 
-    // Soft graduated outer shadow strictly outside the capsule glass, matching the ring.
+    // Soft stepped outer shadow strictly outside the capsule surface.
     cr.save()?;
     cr.set_fill_rule(cairo::FillRule::EvenOdd);
     for (pad, alpha) in [(1.8, 0.065), (3.6, 0.038), (5.4, 0.018)] {
@@ -744,57 +1017,17 @@ fn capsule(
     }
     cr.restore()?;
 
-    // Carry the ring gradient through the captions, tinted by the capsule colors.
-    let top_color = lerp_rgb(palette.ring_top, palette.capsule_top, 0.5);
-    let bottom_color = lerp_rgb(palette.ring_bottom, palette.capsule_bottom, 0.5);
-    let rim_top = lerp_rgb(palette.rim_top, palette.capsule_border, 0.5);
-    let glass = LinearGradient::new(-w * 0.3, top, w * 0.25, top + h);
-    for (stop, rgb, alpha) in [
-        (0.0, top_color, material.opacity(0.61, 0.71)),
-        (0.42, palette.ring_mid, material.opacity(0.55, 0.66)),
-        (1.0, bottom_color, material.opacity(0.63, 0.74)),
-    ] {
-        glass.add_color_stop_rgba(stop, rgb.0, rgb.1, rgb.2, alpha);
-    }
+    let fill = palette.capsule_fill();
     cr.new_path();
     rounded_rect(cr, left, top, w, h, radius);
-    cr.set_source(&glass)?;
-    cr.fill()?;
+    color(cr, fill, material.ring_opacity(1.02));
+    cr.fill_preserve()?;
 
-    // Subtle inner top specular catchlight for translucent glass depth.
-    if !high_contrast && material != Material::Solid {
-        cr.save()?;
-        cr.new_path();
-        rounded_rect(cr, left, top, w, h, radius);
-        cr.clip();
-        let sheen = LinearGradient::new(0.0, top, 0.0, y);
-        sheen.add_color_stop_rgba(0.0, rim_top.0, rim_top.1, rim_top.2, 0.10);
-        sheen.add_color_stop_rgba(1.0, rim_top.0, rim_top.1, rim_top.2, 0.0);
-        cr.set_source(&sheen)?;
-        cr.paint()?;
-        cr.restore()?;
-    }
-
-    // Diagonal glass rim matching `draw_ring_rim_at`.
-    let rim_bottom = lerp_rgb(palette.capsule_border, palette.rim_bottom, 0.5);
-    let rim = LinearGradient::new(-w * 0.25, top, w * 0.25, top + h);
-    rim.add_color_stop_rgba(
-        0.0,
-        rim_top.0,
-        rim_top.1,
-        rim_top.2,
-        if high_contrast { 1.0 } else { 0.70 },
+    color(
+        cr,
+        palette.capsule_rim(),
+        if high_contrast { 1.0 } else { 0.44 },
     );
-    rim.add_color_stop_rgba(
-        1.0,
-        rim_bottom.0,
-        rim_bottom.1,
-        rim_bottom.2,
-        if high_contrast { 1.0 } else { 0.27 },
-    );
-    cr.new_path();
-    rounded_rect(cr, left, top, w, h, radius);
-    cr.set_source(&rim)?;
     cr.set_line_width(if high_contrast { 1.6 } else { 1.0 });
     cr.stroke()?;
 
@@ -805,17 +1038,17 @@ fn capsule(
         } else {
             EllipsizeMode::End
         });
-        layout.set_width(((w - 20.0) * f64::from(SCALE)) as i32);
+        layout.set_width(((w - 22.0) * f64::from(SCALE)) as i32);
         layout.set_alignment(Alignment::Center);
         let (_, text_h) = layout.pixel_size();
         let text_top = y - f64::from(text_h) / 2.0;
         let attrs = layout.attributes();
-        layout.set_attributes(None);
-        cr.move_to(-(w - 20.0) / 2.0, text_top + 1.0);
+        layout.set_attributes(Some(&default_text_attrs()));
+        cr.move_to(-(w - 22.0) / 2.0, text_top + 1.0);
         color(cr, palette.text_shadow, 0.80);
         pangocairo::functions::show_layout(cr, &layout);
         layout.set_attributes(attrs.as_ref());
-        cr.move_to(-(w - 20.0) / 2.0, text_top);
+        cr.move_to(-(w - 22.0) / 2.0, text_top);
         cr.set_source_rgb(
             palette.text_capsule.0,
             palette.text_capsule.1,
@@ -827,7 +1060,7 @@ fn capsule(
             cr,
             &layout,
             y,
-            w - 20.0,
+            w - 22.0,
             palette.text_capsule,
             palette.text_shadow,
         )?;
@@ -1158,7 +1391,7 @@ fn capsule_cached(
         };
         let (text_width, _) = measure_text(&combined, if is_query { 14.0 } else { 12.0 }, true);
         let h = if is_query { 32.0 } else { 26.0 };
-        let w = (f64::from(text_width) + 26.0).clamp(h, max_w);
+        let w = (f64::from(text_width) + 28.0).clamp(h, max_w);
         let surf_w = w + CAPSULE_CACHE_PAD * 2.0;
         let surf_h = h + CAPSULE_CACHE_PAD * 2.0;
         let surf = ImageSurface::create(
@@ -1195,28 +1428,20 @@ fn ring_material_at(
     material: Material,
     palette: &Palette,
 ) -> Result<(), cairo::Error> {
-    // A graduated shadow just outside the rim leaves the center fully clear.
-    let shadow = RadialGradient::new(0.0, 1.0, outer, 0.0, 1.0, outer + 8.5);
-    shadow.add_color_stop_rgba(0.0, palette.shadow.0, palette.shadow.1, palette.shadow.2, 0.13);
-    shadow.add_color_stop_rgba(1.0, palette.shadow.0, palette.shadow.1, palette.shadow.2, 0.0);
-    cr.new_path();
-    cr.arc(0.0, 1.0, outer + 8.5, 0.0, TAU);
-    cr.arc_negative(0.0, 1.0, outer, TAU, 0.0);
-    cr.close_path();
-    cr.set_source(&shadow)?;
-    cr.fill()?;
-
-    // Vertical gradient uses Pixman's fast scanline path during dynamic 2D pulse frames.
-    let glass = LinearGradient::new(0.0, -outer, 0.0, outer);
-    for (t, rgb, alpha) in [
-        (0.0, palette.ring_top, material.opacity(0.61, 0.71)),
-        (0.42, palette.ring_mid, material.opacity(0.55, 0.66)),
-        (1.0, palette.ring_bottom, material.opacity(0.63, 0.74)),
-    ] {
-        glass.add_color_stop_rgba(t, rgb.0, rgb.1, rgb.2, alpha);
+    // Stepped soft shadow just outside the rim leaves the center hole completely clear.
+    cr.save()?;
+    cr.set_line_join(LineJoin::Round);
+    for (expand, width, alpha) in [(1.4, 2.6, 0.10), (3.8, 2.8, 0.055), (6.4, 2.8, 0.024)] {
+        cr.new_path();
+        cr.arc(0.0, 1.0, outer + expand, 0.0, TAU);
+        color(cr, palette.shadow, alpha);
+        cr.set_line_width(width);
+        cr.stroke()?;
     }
+    cr.restore()?;
+
     sector_at(cr, 0.0, TAU, inner, outer);
-    cr.set_source(&glass)?;
+    color(cr, palette.ring_fill(), material.ring_opacity(0.96));
     cr.fill()
 }
 
@@ -1231,22 +1456,11 @@ fn draw_ring_rim_at(
     high_contrast: bool,
     palette: &Palette,
 ) -> Result<(), cairo::Error> {
-    let rim = LinearGradient::new(0.0, -outer, 0.0, outer);
-    rim.add_color_stop_rgba(
-        0.0,
-        palette.rim_top.0,
-        palette.rim_top.1,
-        palette.rim_top.2,
-        if high_contrast { 1.0 } else { 0.70 },
+    color(
+        cr,
+        palette.rim_stroke(),
+        if high_contrast { 1.0 } else { 0.45 },
     );
-    rim.add_color_stop_rgba(
-        1.0,
-        palette.rim_bottom.0,
-        palette.rim_bottom.1,
-        palette.rim_bottom.2,
-        if high_contrast { 1.0 } else { 0.27 },
-    );
-    cr.set_source(&rim)?;
     cr.set_line_width(if high_contrast { 1.8 } else { 1.0 });
     for radius in [inner, outer] {
         cr.new_sub_path();
@@ -1646,16 +1860,17 @@ fn fit_item_label_cached(
     (size, label_x, width)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_icon_foreground(
     cr: &Context,
     item: &Item,
+    tint: Rgb,
     y: f64,
     plate: f64,
     icon_size: f64,
     palette: &Palette,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
-    let tint = palette.accent(item.icon);
     cr.save()?;
     if let Some(image) = &item.pixbuf {
         let width = f64::from(image.width());
@@ -1698,17 +1913,18 @@ fn draw_icon_foreground(
     cr.restore()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_icon_plate_uncached(
     cr: &Context,
     item: &Item,
+    tint: Rgb,
     y: f64,
     plate: f64,
     icon_size: f64,
     palette: &Palette,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
-    let tint = palette.accent(item.icon);
-    // Draw shell background, then foreground, then active dot on top.
+    // Draw flat tinted plate, then foreground, then active indicator dot on top.
     rounded_rect(
         cr,
         -plate / 2.0,
@@ -1717,15 +1933,12 @@ fn draw_icon_plate_uncached(
         plate,
         plate * 0.29,
     );
-    let plate_glass = LinearGradient::new(0.0, y - plate / 2.0, 0.0, y + plate / 2.0);
-    plate_glass.add_color_stop_rgba(0.0, tint.0, tint.1, tint.2, 0.21 * alpha);
-    plate_glass.add_color_stop_rgba(1.0, tint.0, tint.1, tint.2, 0.07 * alpha);
-    cr.set_source(&plate_glass)?;
+    color(cr, tint, 0.14 * alpha);
     cr.fill_preserve()?;
-    color(cr, tint, 0.42 * alpha);
-    cr.set_line_width(0.8);
+    color(cr, tint, 0.36 * alpha);
+    cr.set_line_width(0.85);
     cr.stroke()?;
-    draw_icon_foreground(cr, item, y, plate, icon_size, palette, alpha)?;
+    draw_icon_foreground(cr, item, tint, y, plate, icon_size, palette, alpha)?;
     if item.active {
         let dot_x = plate / 2.0 - 2.0;
         let dot_y = y - plate / 2.0 + 2.0;
@@ -1734,7 +1947,7 @@ fn draw_icon_plate_uncached(
         color(cr, tint, 0.98 * alpha);
         cr.fill_preserve()?;
         cr.set_line_width(1.2);
-        color(cr, palette.ring_mid, 0.95 * alpha);
+        color(cr, palette.ring_fill(), 0.95 * alpha);
         cr.stroke()?;
     }
     Ok(())
@@ -1748,7 +1961,7 @@ struct IconPlateKey {
     plate_bits: u64,
     icon_size_bits: u64,
     tint: [u64; 3],
-    ring_mid: [u64; 3],
+    ring_fill: [u64; 3],
     text_primary: [u64; 3],
     sx: u64,
     sy: u64,
@@ -1763,6 +1976,7 @@ struct CachedIconPlate {
 fn cached_icon_plate_surface(
     cr: &Context,
     item: &Item,
+    tint: Rgb,
     plate: f64,
     icon_size: f64,
     palette: &Palette,
@@ -1772,7 +1986,6 @@ fn cached_icon_plate_surface(
             RefCell::new(HashMap::new());
     }
     let (sx, sy) = surface_device_scale(cr);
-    let tint = palette.accent(item.icon);
     let key = IconPlateKey {
         icon: item.icon,
         pixbuf_ptr: item.pixbuf.as_ref().map_or(0, |pb| pb.as_ptr() as usize),
@@ -1780,7 +1993,7 @@ fn cached_icon_plate_surface(
         plate_bits: plate.to_bits(),
         icon_size_bits: icon_size.to_bits(),
         tint: rgb_bits(tint),
-        ring_mid: rgb_bits(palette.ring_mid),
+        ring_fill: rgb_bits(palette.ring_fill()),
         text_primary: rgb_bits(palette.text_primary),
         sx: sx.to_bits(),
         sy: sy.to_bits(),
@@ -1807,7 +2020,7 @@ fn cached_icon_plate_surface(
         {
             let ctx = Context::new(&surf)?;
             ctx.translate(half, half);
-            draw_icon_plate_uncached(&ctx, item, 0.0, plate, icon_size, palette, 1.0)?;
+            draw_icon_plate_uncached(&ctx, item, tint, 0.0, plate, icon_size, palette, 1.0)?;
         }
         if map.len() >= 128 {
             map.retain(|_, entry| entry.pixbuf.as_ref().is_none_or(|w| w.upgrade().is_some()));
@@ -1827,9 +2040,11 @@ fn cached_icon_plate_surface(
     })
 }
 
-fn draw_icon_plate(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_icon_plate_tinted(
     cr: &Context,
     item: &Item,
+    tint: Rgb,
     y: f64,
     plate: f64,
     icon_size: f64,
@@ -1854,11 +2069,11 @@ fn draw_icon_plate(
     .into_iter()
     .find(|&(p, i)| (plate - p).abs() < 0.05 && (icon_size - i).abs() < 0.05);
     if let Some((cp, ci)) = canonical {
-        let (surf, half) = cached_icon_plate_surface(cr, item, cp, ci, palette)?;
+        let (surf, half) = cached_icon_plate_surface(cr, item, tint, cp, ci, palette)?;
         return paint_surface(cr, &surf, -half, y - half, alpha);
     }
 
-    let (surf, half) = cached_icon_plate_surface(cr, item, BOX_PLATE, BOX_ICON, palette)?;
+    let (surf, half) = cached_icon_plate_surface(cr, item, tint, BOX_PLATE, BOX_ICON, palette)?;
     let s = plate / BOX_PLATE;
     cr.save()?;
     cr.translate(0.0, y);
@@ -1867,10 +2082,33 @@ fn draw_icon_plate(
     cr.restore()
 }
 
+#[cfg(test)]
+fn draw_icon_plate(
+    cr: &Context,
+    item: &Item,
+    y: f64,
+    plate: f64,
+    icon_size: f64,
+    palette: &Palette,
+    alpha: f64,
+) -> Result<(), cairo::Error> {
+    draw_icon_plate_tinted(
+        cr,
+        item,
+        palette.accent(item.icon),
+        y,
+        plate,
+        icon_size,
+        palette,
+        alpha,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_item(
     cr: &Context,
     item: &Item,
+    tint: Rgb,
     start: f64,
     end: f64,
     count: usize,
@@ -1905,9 +2143,10 @@ fn draw_item(
     if tilt.abs() >= 0.003 {
         cr.rotate(tilt);
     }
-    draw_icon_plate(
+    draw_icon_plate_tinted(
         cr,
         item,
+        tint,
         style.icon_y,
         style.plate,
         style.icon_size,
@@ -2219,7 +2458,7 @@ fn draw_sector_chrome(
     if (slot.focused() || pressed)
         && let Some(face) = slot.faces.last()
     {
-        let tint = palette.accent(face.item.icon);
+        let tint = view.item_accent(face.item.icon);
         sector(cr, start, end);
         color(
             cr,
@@ -2299,6 +2538,7 @@ fn draw_sectors(
             draw_item(
                 cr,
                 &face.item,
+                view.item_accent(face.item.icon),
                 start,
                 end,
                 count,
@@ -2596,54 +2836,16 @@ fn draw_loading_ring_3d(
             Transform3D::project_world(face_center.add(face_u.scale(fx)).add(face_v.scale(fy)))
         };
 
-        let gy_top = if hy0.is_finite() { hy0 } else { -OUTER };
-        let gy_bot = if hy1.is_finite() && hy1 > gy_top + 1.0 {
-            hy1
-        } else {
-            gy_top + 2.0 * OUTER
-        };
-        // Screen-aligned vertical gradients use Pixman's scanline fast path (~5× faster than diagonal).
-        let glass = LinearGradient::new(0.0, gy_top, 0.0, gy_bot);
-        for (t, rgb, alpha) in [
-            (0.0, palette.ring_top, material.opacity(0.61, 0.71)),
-            (0.42, palette.ring_mid, material.opacity(0.55, 0.66)),
-            (1.0, palette.ring_bottom, material.opacity(0.63, 0.74)),
-        ] {
-            glass.add_color_stop_rgba(t, rgb.0, rgb.1, rgb.2, alpha);
-        }
-        let sheen = face_n.dot(half_vec).max(0.0).powf(4.0) * pose.depth;
         cr.save()?;
         cr.set_fill_rule(FillRule::EvenOdd);
         trace_face(cr);
-        cr.set_source(&glass)?;
-        if sheen > 0.005 {
-            cr.fill_preserve()?;
-            // Soft 3D specular light reflection sweeping across the glass face.
-            let sheen_grad = LinearGradient::new(0.0, gy_top, 0.0, gy_bot);
-            let highlight = lerp_rgb(palette.rim_top, accent, 0.35);
-            let peak = if view.high_contrast { 0.14 } else { 0.22 } * sheen;
-            let band = (0.5 - 0.22 * face_n.1).clamp(0.18, 0.82);
-            sheen_grad.add_color_stop_rgba(0.0, highlight.0, highlight.1, highlight.2, 0.0);
-            sheen_grad.add_color_stop_rgba(
-                (band - 0.06).max(0.01),
-                highlight.0,
-                highlight.1,
-                highlight.2,
-                peak,
-            );
-            sheen_grad.add_color_stop_rgba(
-                (band + 0.06).min(0.99),
-                highlight.0,
-                highlight.1,
-                highlight.2,
-                peak * 0.85,
-            );
-            sheen_grad.add_color_stop_rgba(1.0, highlight.0, highlight.1, highlight.2, 0.0);
-            cr.set_source(&sheen_grad)?;
-            cr.fill()?;
-        } else {
-            cr.fill()?;
+        if material.uses_backdrop()
+            && let Some(bd) = view.backdrop
+        {
+            bd.paint_clipped(cr, 1.0)?;
         }
+        color(cr, palette.ring_fill(), material.ring_opacity(0.96));
+        cr.fill()?;
 
         // Keep fading or emerging sectors aligned with the ring during brief entry/settle.
         let face_facing = (cam.2.abs() / PERSPECTIVE_D).clamp(0.0, 1.0);
@@ -2668,22 +2870,11 @@ fn draw_loading_ring_3d(
         cr.restore()?;
 
         // Near face rims (matching 2D rim stroke and blending cleanly as depth -> 0).
-        let rim = LinearGradient::new(0.0, gy_top, 0.0, gy_bot);
-        rim.add_color_stop_rgba(
-            0.0,
-            palette.rim_top.0,
-            palette.rim_top.1,
-            palette.rim_top.2,
-            if view.high_contrast { 1.0 } else { 0.70 },
+        color(
+            cr,
+            palette.rim_stroke(),
+            if view.high_contrast { 1.0 } else { 0.45 },
         );
-        rim.add_color_stop_rgba(
-            1.0,
-            palette.rim_bottom.0,
-            palette.rim_bottom.1,
-            palette.rim_bottom.2,
-            if view.high_contrast { 1.0 } else { 0.27 },
-        );
-        cr.set_source(&rim)?;
         cr.set_line_width(if view.high_contrast { 1.8 } else { 1.0 });
         trace_face(cr);
         cr.stroke()?;
@@ -2692,12 +2883,12 @@ fn draw_loading_ring_3d(
             cr.new_path();
             trace_polygon(cr, &face_outer);
             cr.set_line_width(if view.high_contrast { 2.2 } else { 1.4 });
-            color(cr, accent, (0.35 + 0.40 * sheen) * pose.depth);
+            color(cr, accent, 0.45 * pose.depth);
             cr.stroke()?;
         }
     }
 
-    if material == Material::Frosted {
+    if material.uses_compositor_blur() {
         Ok(blur_region_3d(geom, scale, &outer_hull, &inner_front, &inner_back))
     } else {
         Ok(Region::create())
@@ -2750,8 +2941,15 @@ fn draw_inner(cr: &Context, geom: &Geometry, view: &View<'_>) -> Result<Region, 
     let blur = if let Some(pose) = view.motion.loading_pose() {
         draw_loading_ring_3d(cr, geom, scale, view, material, pose)?
     } else if let Some((inner, outer)) = ring_radii(view.motion) {
+        if material.uses_backdrop()
+            && let Some(bd) = view.backdrop
+        {
+            sector_at(cr, 0.0, TAU, inner, outer);
+            bd.paint_clipped(cr, 1.0)?;
+            cr.new_path();
+        }
         ring_material_at(cr, inner, outer, material, palette)?;
-        let blur = if material == Material::Frosted {
+        let blur = if material.uses_compositor_blur() {
             ring_blur_region_cached(geom.center_x, geom.center_y, inner, outer, scale)?
         } else {
             Region::create()
@@ -2768,8 +2966,15 @@ fn draw_inner(cr: &Context, geom: &Geometry, view: &View<'_>) -> Result<Region, 
         draw_ring_rim_at(cr, inner, outer, view.high_contrast, palette)?;
         blur
     } else {
+        if material.uses_backdrop()
+            && let Some(bd) = view.backdrop
+        {
+            sector_at(cr, 0.0, TAU, INNER, OUTER);
+            bd.paint_clipped(cr, 1.0)?;
+            cr.new_path();
+        }
         draw_ring_material_cached(cr, material, palette)?;
-        let blur = if material == Material::Frosted {
+        let blur = if material.uses_compositor_blur() {
             ring_blur_region_cached(geom.center_x, geom.center_y, INNER, OUTER, scale)?
         } else {
             Region::create()
@@ -2803,6 +3008,25 @@ fn draw_captions(
     let outer = caption_outer_radius(view.motion);
     let draw_capsule =
         |text: &str, y: f64, max_w: f64, suggestion: Option<&str>| -> Result<(), cairo::Error> {
+            if material.uses_backdrop()
+                && let Some(bd) = view.backdrop
+            {
+                let is_query = suggestion.is_some();
+                let suffix = suggestion.unwrap_or_default();
+                let combined = if suffix.is_empty() {
+                    text.to_owned()
+                } else {
+                    format!("{text}{suffix}")
+                };
+                let (text_width, _) =
+                    measure_text(&combined, if is_query { 14.0 } else { 12.0 }, true);
+                let h = if is_query { 32.0 } else { 26.0 };
+                let w = (f64::from(text_width) + 28.0).clamp(h, max_w);
+                cr.new_path();
+                rounded_rect(cr, -w * 0.5, y - h * 0.5, w, h, h * 0.5);
+                bd.paint_clipped(cr, alpha)?;
+                cr.new_path();
+            }
             let (w, h) = capsule_cached(
                 cr,
                 text,
@@ -2814,7 +3038,7 @@ fn draw_captions(
                 palette,
                 alpha,
             )?;
-            if material == Material::Frosted
+            if material.uses_compositor_blur()
                 && let Some(blur) = blur
             {
                 blur.union(&capsule_region(
@@ -2853,6 +3077,179 @@ pub fn draw(cr: &Context, geom: &Geometry, view: &View<'_>) -> Region {
     })
 }
 
+/// Draws the keyboard shortcuts Help Overlay centered on the ring.
+pub fn draw_help_overlay(
+    cr: &Context,
+    geom: &Geometry,
+    viewport: (f64, f64),
+    view: &View<'_>,
+    kb: &KeybindsConfig,
+) -> Result<Region, cairo::Error> {
+    let scale = geom.scale * view.motion.scale().max(0.01);
+    let box_w = 432.0;
+    let box_h = 348.0;
+    let half_w = box_w * 0.5 * scale + 12.0;
+    let half_h = box_h * 0.5 * scale + 12.0;
+    let hx = geom
+        .center_x
+        .clamp(half_w.min(viewport.0 * 0.5), (viewport.0 - half_w).max(viewport.0 * 0.5));
+    let hy = geom
+        .center_y
+        .clamp(half_h.min(viewport.1 * 0.5), (viewport.1 - half_h).max(viewport.1 * 0.5));
+
+    let p = view.palette;
+    let material = Material::for_view(view);
+    let x = -box_w * 0.5;
+    let y = -box_h * 0.5;
+
+    cr.save()?;
+    cr.translate(hx, hy);
+    cr.scale(scale, scale);
+
+    // Outer drop shadow
+    cr.save()?;
+    cr.set_fill_rule(FillRule::EvenOdd);
+    for (pad, alpha) in [(2.4, 0.11), (5.2, 0.065), (8.4, 0.03)] {
+        cr.new_path();
+        rounded_rect(
+            cr,
+            x - pad,
+            y + 2.0 - pad,
+            box_w + 2.0 * pad,
+            box_h + 2.0 * pad,
+            18.0 + pad,
+        );
+        rounded_rect(cr, x, y, box_w, box_h, 18.0);
+        color(cr, p.shadow, alpha);
+        cr.fill()?;
+    }
+    cr.restore()?;
+
+    // Backdrop blur + flat panel fill
+    cr.new_path();
+    rounded_rect(cr, x, y, box_w, box_h, 18.0);
+    if material.uses_backdrop()
+        && let Some(bd) = view.backdrop
+    {
+        bd.paint_clipped(cr, 1.0)?;
+    }
+    color(cr, p.ring_fill(), material.heavy_opacity(0.64));
+    cr.fill_preserve()?;
+
+    color(
+        cr,
+        p.rim_stroke(),
+        if view.high_contrast { 1.0 } else { 0.45 },
+    );
+    cr.set_line_width(if view.high_contrast { 1.8 } else { 1.0 });
+    cr.stroke()?;
+
+    let fmt_list = |l: &crate::config::KeyList| -> String {
+        if l.0.is_empty() {
+            "Unbound".into()
+        } else {
+            l.0.join(", ")
+        }
+    };
+    let next_prev = format!("{} / {}", fmt_list(&kb.next), fmt_list(&kb.previous));
+    let act_sec = format!(
+        "{} / {}",
+        fmt_list(&kb.activate),
+        fmt_list(&kb.secondary_activate)
+    );
+    let open_dir = fmt_list(&kb.open_current_folder);
+    let comps = format!(
+        "{} / {}",
+        fmt_list(&kb.accept_completion),
+        fmt_list(&kb.undo_completion)
+    );
+    let back_home = format!("{} / {}", fmt_list(&kb.back), fmt_list(&kb.home));
+    let pages = format!(
+        "{} / {}",
+        fmt_list(&kb.page_next),
+        fmt_list(&kb.page_previous)
+    );
+    let clear_q = fmt_list(&kb.clear_query);
+    let help_k = fmt_list(&kb.help);
+
+    let title_lay = text_layout(cr, "ReCircles Shortcuts", 15.0, true);
+    title_lay.set_ellipsize(EllipsizeMode::End);
+    title_lay.set_width(((box_w - 44.0) * f64::from(SCALE)) as i32);
+    cr.move_to(x + 22.0, y + 17.0);
+    color(cr, p.text_primary, 1.0);
+    pangocairo::functions::show_layout(cr, &title_lay);
+
+    // Header divider
+    let div_y = y + 48.0;
+    cr.new_path();
+    cr.move_to(x + 20.0, div_y);
+    cr.line_to(x + box_w - 20.0, div_y);
+    color(cr, p.divider, if view.high_contrast { 0.45 } else { 0.16 });
+    cr.set_line_width(1.0);
+    cr.stroke()?;
+
+    let rows: [(&str, &str); 9] = [
+        ("Next / Previous", &next_prev),
+        ("Activate / Secondary", &act_sec),
+        ("Open Current Folder", &open_dir),
+        ("Complete / Parent Dir", &comps),
+        ("Step Back / Home", &back_home),
+        ("Next / Prev Page", &pages),
+        ("Clear Search", &clear_q),
+        ("Delete Word", "Ctrl+BackSpace"),
+        ("Toggle Help", &help_k),
+    ];
+
+    for (idx, (label, binding)) in rows.iter().enumerate() {
+        let ry = y + 59.0 + idx as f64 * 27.0;
+        let lbl = text_layout(cr, label, 12.5, false);
+        lbl.set_ellipsize(EllipsizeMode::End);
+        lbl.set_width((166.0 * f64::from(SCALE)) as i32);
+        cr.move_to(x + 22.0, ry);
+        color(cr, p.text_suggestion, 0.94);
+        pangocairo::functions::show_layout(cr, &lbl);
+
+        let val = text_layout(cr, binding, 12.0, true);
+        val.set_ellipsize(EllipsizeMode::End);
+        val.set_alignment(Alignment::Right);
+        val.set_width((210.0 * f64::from(SCALE)) as i32);
+        cr.move_to(x + box_w - 22.0 - 210.0, ry);
+        color(cr, p.text_primary, 0.98);
+        pangocairo::functions::show_layout(cr, &val);
+    }
+
+    // Footer divider
+    let foot_div_y = y + box_h - 38.0;
+    cr.new_path();
+    cr.move_to(x + 20.0, foot_div_y);
+    cr.line_to(x + box_w - 20.0, foot_div_y);
+    color(cr, p.divider, if view.high_contrast { 0.35 } else { 0.12 });
+    cr.set_line_width(1.0);
+    cr.stroke()?;
+
+    let hint_lay = text_layout(cr, "Press Esc or click anywhere to dismiss", 11.5, false);
+    hint_lay.set_ellipsize(EllipsizeMode::End);
+    hint_lay.set_alignment(Alignment::Center);
+    hint_lay.set_width(((box_w - 40.0) * f64::from(SCALE)) as i32);
+    cr.move_to(x + 20.0, y + box_h - 26.0);
+    color(cr, p.text_suggestion, 0.82);
+    pangocairo::functions::show_layout(cr, &hint_lay);
+
+    cr.restore()?;
+
+    let region = if material.uses_compositor_blur() {
+        Region::create_rectangle(&RectangleInt::new(
+            (hx - box_w * 0.5 * scale).floor() as i32,
+            (hy - box_h * 0.5 * scale).floor() as i32,
+            (box_w * scale).ceil() as i32,
+            (box_h * scale).ceil() as i32,
+        ))
+    } else {
+        Region::create()
+    };
+    Ok(region)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2870,7 +3267,17 @@ mod tests {
             {
                 let cr = Context::new(&image).unwrap();
                 cr.translate(40.0, 20.0);
-                capsule(&cr, "", 0.0, 80.0, None, Material::Translucent, false, &palette).unwrap();
+                capsule(
+                    &cr,
+                    "",
+                    0.0,
+                    80.0,
+                    None,
+                    Material::translucent(),
+                    false,
+                    &palette,
+                )
+                .unwrap();
             }
             let offset = 20 * image.stride() as usize + 40 * 4;
             let pixels = image.data().unwrap();
@@ -2905,7 +3312,10 @@ mod tests {
                 page: None,
                 high_contrast: false,
                 solid: false,
+                translucency: 60,
+                blur: 20,
                 blur_available: true,
+                backdrop: None,
                 loading_accent: None,
             };
             let region = draw_inner(&Context::new(&image).unwrap(), &g, &view).unwrap();
@@ -2957,7 +3367,10 @@ mod tests {
                     &cr,
                     &g,
                     &View {
-                        blur_available: false,
+                        translucency: 60,
+                blur: 20,
+                blur_available: false,
+                backdrop: None,
                         ..view
                     }
                 )
@@ -2987,7 +3400,10 @@ mod tests {
                     page: None,
                     high_contrast: false,
                     solid: true,
-                    blur_available: false,
+                    translucency: 60,
+                blur: 20,
+                blur_available: false,
+                backdrop: None,
                     loading_accent: None,
                 };
                 draw_inner(&cr, &g, &view).unwrap();
@@ -3031,7 +3447,10 @@ mod tests {
                 page: None,
                 high_contrast: true,
                 solid: true,
+                translucency: 60,
+                blur: 20,
                 blur_available: false,
+                backdrop: None,
                 loading_accent: None,
             };
             draw_inner(&cr, &g, &view).unwrap();
@@ -3109,7 +3528,10 @@ mod tests {
                 page: None,
                 high_contrast: false,
                 solid: true,
+                translucency: 60,
+                blur: 20,
                 blur_available: false,
+                backdrop: None,
                 loading_accent: None,
             };
             draw_inner(&cr, &g, &view).unwrap();
@@ -3181,7 +3603,10 @@ mod tests {
                 page: None,
                 high_contrast: false,
                 solid: true,
+                translucency: 60,
+                blur: 20,
                 blur_available: false,
+                backdrop: None,
                 loading_accent: None,
             };
             draw_inner(&cr, &g, &view).unwrap();
@@ -3226,7 +3651,10 @@ mod tests {
                 page: None,
                 high_contrast: false,
                 solid: false,
+                translucency: 60,
+                blur: 20,
                 blur_available: true,
+                backdrop: None,
                 loading_accent: Some(palette.accent_bluetooth),
             };
             let region = draw_inner(&Context::new(&image).unwrap(), &g, &view).unwrap();
@@ -3416,7 +3844,10 @@ mod tests {
                 page: Some((1, 3)),
                 high_contrast: true,
                 solid: false,
+                translucency: 60,
+                blur: 20,
                 blur_available: true,
+                backdrop: None,
                 loading_accent: None,
             };
             draw(&cr, &geom, &view);
@@ -3456,7 +3887,10 @@ mod tests {
                 page: None,
                 high_contrast: false,
                 solid: false,
+                translucency: 60,
+                blur: 20,
                 blur_available: true,
+                backdrop: None,
                 loading_accent: Some(palette.accent_wifi),
             };
             draw(&cr, &geom, &view);
@@ -3571,8 +4005,8 @@ mod tests {
         };
 
         let base = Palette::default();
-        let (body_frosted, rim_normal) = render_pixel(Material::Frosted, false, &base, 1.0);
-        let (body_solid, rim_hc) = render_pixel(Material::Solid, true, &base, 1.0);
+        let (body_frosted, rim_normal) = render_pixel(Material::frosted(), false, &base, 1.0);
+        let (body_solid, rim_hc) = render_pixel(Material::solid(), true, &base, 1.0);
         assert!(body_solid[3] > body_frosted[3], "Solid material should have higher alpha");
         assert!(rim_hc[3] >= rim_normal[3] && rim_hc != rim_normal);
 
@@ -3580,11 +4014,11 @@ mod tests {
         green.ring_top = (0.05, 0.90, 0.15);
         green.ring_mid = (0.05, 0.85, 0.15);
         green.ring_bottom = (0.05, 0.80, 0.15);
-        let (body_green, _) = render_pixel(Material::Solid, false, &green, 1.0);
+        let (body_green, _) = render_pixel(Material::solid(), false, &green, 1.0);
         assert!(body_green[1] > body_solid[1] + 50, "Palette change must invalidate cache");
 
         // 2x HiDPI renders validly without panicking or stale 1x artifacts.
-        let (body_2x, _) = render_pixel(Material::Solid, false, &green, 2.0);
+        let (body_2x, _) = render_pixel(Material::solid(), false, &green, 2.0);
         assert!(body_2x[1] > body_solid[1] + 50);
     }
 
@@ -3622,7 +4056,10 @@ mod tests {
                 page: None,
                 high_contrast: false,
                 solid: false,
+                translucency: 60,
+                blur: 20,
                 blur_available: true,
+                backdrop: None,
                 loading_accent: None,
             };
             let region = draw_inner(&Context::new(&image).unwrap(), &g, &view).unwrap();
@@ -3714,7 +4151,7 @@ mod tests {
                     60.0,
                     240.0,
                     None,
-                    Material::Frosted,
+                    Material::frosted(),
                     false,
                     palette,
                     1.0,
@@ -3786,7 +4223,10 @@ mod tests {
                     page: Some((1, 2)),
                     high_contrast: false,
                     solid: false,
+                    translucency: 60,
+                    blur: 20,
                     blur_available: true,
+                    backdrop: None,
                     loading_accent: None,
                 };
                 let _ = draw(&cr, &geom, &view);
@@ -3836,7 +4276,10 @@ mod tests {
                     page: None,
                     high_contrast: false,
                     solid: false,
+                    translucency: 60,
+                    blur: 20,
                     blur_available: true,
+                    backdrop: None,
                     loading_accent: Some(palette.accent_bluetooth),
                 };
                 let region = draw(&cr, &geom, &view);

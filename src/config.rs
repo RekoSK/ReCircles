@@ -26,19 +26,28 @@ fn is_false(value: &bool) -> bool {
 }
 
 pub fn default_main_menu() -> Vec<MainMenuEntry> {
-    ["files", "apps", "windows", "wifi", "bluetooth", "settings"]
-        .into_iter()
-        .map(|name| MainMenuEntry {
-            name: name.into(),
-            label: None,
-            icon: None,
-        })
-        .collect()
+    [
+        "files",
+        "apps",
+        "windows",
+        "wifi",
+        "bluetooth",
+        "clipboard",
+        "settings",
+    ]
+    .into_iter()
+    .map(|name| MainMenuEntry {
+        name: name.into(),
+        label: None,
+        icon: None,
+        accent: None,
+    })
+    .collect()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
-    #[serde(default = "default_main_menu")]
+    #[serde(default = "default_main_menu", deserialize_with = "deserialize_main_menu")]
     pub main_menu: Vec<MainMenuEntry>,
     #[serde(default)]
     pub appearance: AppearanceConfig,
@@ -67,21 +76,42 @@ impl AppConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+pub const DEFAULT_TRANSLUCENCY: u8 = 70;
+pub const DEFAULT_BLUR: u8 = 20;
+/// Maximum Gaussian blur standard deviation (at 100% blur, 1.0x DPI scale) in logical pixels.
+pub const MAX_BLUR_SIGMA_LOGICAL: f64 = 32.0;
+
+/// Returns linear `(blur_sigma_px, saturation)` for a `0..=100` blur percentage at `dpi_scale`.
+/// `0%` returns `None` (completely unblurred). `1..=100%` scales strictly linearly from
+/// `0.32 * dpi_scale` to `32.0 * dpi_scale`.
+pub fn linear_blur_params(blur_pct: u8, dpi_scale: f64) -> Option<(f64, f64)> {
+    let pct = blur_pct.min(100);
+    if pct == 0 {
+        return None;
+    }
+    let t = f64::from(pct) / 100.0;
+    let scale = dpi_scale.clamp(0.5, 4.0);
+    let sigma = (t * MAX_BLUR_SIGMA_LOGICAL * scale).clamp(0.05, 64.0);
+    let sat = 1.0 + 0.24 * t;
+    Some((sigma, sat))
+}
+
+fn is_default_scale(v: &f64) -> bool {
+    (*v - 1.0).abs() < 1e-6
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AppearanceConfig {
     pub overflow_layout: OverflowLayout,
     pub animations: bool,
-    #[serde(
-        default = "default_true",
-        alias = "3d_animation",
-        alias = "three_d_animation",
-        alias = "loading_3d"
-    )]
     pub animation_3d: bool,
-    pub translucent: bool,
-    pub blur: bool,
+    pub translucency: u8,
+    pub blur: u8,
     pub high_contrast: bool,
+    #[serde(skip_serializing_if = "is_default_scale")]
+    pub scale: f64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub font: String,
 }
 
 impl Default for AppearanceConfig {
@@ -90,10 +120,136 @@ impl Default for AppearanceConfig {
             overflow_layout: OverflowLayout::default(),
             animations: true,
             animation_3d: true,
-            translucent: true,
-            blur: true,
+            translucency: DEFAULT_TRANSLUCENCY,
+            blur: DEFAULT_BLUR,
             high_contrast: false,
+            scale: 1.0,
+            font: String::new(),
         }
+    }
+}
+
+impl AppearanceConfig {
+    pub fn validate(&mut self) {
+        self.translucency = self.translucency.min(100);
+        self.blur = self.blur.min(100);
+        if !self.scale.is_finite() {
+            self.scale = 1.0;
+        }
+        self.scale = self.scale.clamp(0.6, 2.0);
+    }
+}
+
+impl<'de> Deserialize<'de> for AppearanceConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum PctOrBool {
+            Bool(bool),
+            Int(i64),
+            Float(f64),
+        }
+
+        impl PctOrBool {
+            fn into_blur_pct(self) -> u8 {
+                match self {
+                    Self::Bool(true) => DEFAULT_BLUR,
+                    Self::Bool(false) => 0,
+                    Self::Int(v) => v.clamp(0, 100) as u8,
+                    Self::Float(f) if f.is_finite() => f.round().clamp(0.0, 100.0) as u8,
+                    Self::Float(_) => DEFAULT_BLUR,
+                }
+            }
+
+            fn into_translucency_pct(self) -> u8 {
+                match self {
+                    Self::Bool(true) => DEFAULT_TRANSLUCENCY,
+                    Self::Bool(false) => 0,
+                    Self::Int(v) => v.clamp(0, 100) as u8,
+                    Self::Float(f) if f.is_finite() => f.round().clamp(0.0, 100.0) as u8,
+                    Self::Float(_) => DEFAULT_TRANSLUCENCY,
+                }
+            }
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum LoadingAnimRaw {
+            Bool(bool),
+            Str(String),
+        }
+
+        impl LoadingAnimRaw {
+            fn is_3d(self) -> bool {
+                match self {
+                    Self::Bool(b) => b,
+                    Self::Str(s) => !matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "2d" | "two_d" | "false" | "off"
+                    ),
+                }
+            }
+        }
+
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Raw {
+            #[serde(alias = "layout")]
+            overflow_layout: Option<OverflowLayout>,
+            animations: Option<bool>,
+            reduced_motion: Option<bool>,
+            #[serde(
+                alias = "3d_animation",
+                alias = "three_d_animation",
+                alias = "loading_3d",
+                alias = "loading_animation"
+            )]
+            animation_3d: Option<LoadingAnimRaw>,
+            #[serde(alias = "translucent", alias = "transparency")]
+            translucency: Option<PctOrBool>,
+            blur: Option<PctOrBool>,
+            material: Option<String>,
+            high_contrast: Option<bool>,
+            scale: Option<f64>,
+            font: Option<String>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        let def = Self::default();
+        let mat_lower = raw.material.as_deref().map(str::to_ascii_lowercase);
+        let animations = match (raw.animations, raw.reduced_motion) {
+            (Some(a), _) => a,
+            (None, Some(rm)) => !rm,
+            (None, None) => def.animations,
+        };
+        let animation_3d = raw
+            .animation_3d
+            .map_or(def.animation_3d, LoadingAnimRaw::is_3d);
+        let translucency = match raw.translucency {
+            Some(v) => v.into_translucency_pct(),
+            None if mat_lower.as_deref() == Some("solid") => 0,
+            None => def.translucency,
+        };
+        let blur = match raw.blur {
+            Some(v) => v.into_blur_pct(),
+            None if mat_lower.as_deref() == Some("translucent") => 0,
+            None => def.blur,
+        };
+        let mut cfg = Self {
+            overflow_layout: raw.overflow_layout.unwrap_or(def.overflow_layout),
+            animations,
+            animation_3d,
+            translucency,
+            blur,
+            high_contrast: raw.high_contrast.unwrap_or(def.high_contrast),
+            scale: raw.scale.unwrap_or(def.scale),
+            font: raw.font.unwrap_or(def.font),
+        };
+        cfg.validate();
+        Ok(cfg)
     }
 }
 
@@ -102,6 +258,7 @@ impl Default for AppearanceConfig {
 pub enum OverflowLayout {
     #[default]
     Box,
+    #[serde(alias = "ring")]
     Rings,
 }
 
@@ -170,6 +327,7 @@ impl ColorsConfig {
             apply_str(accents, "windows", &mut self.accents.windows);
             apply_str(accents, "wifi", &mut self.accents.wifi);
             apply_str(accents, "bluetooth", &mut self.accents.bluetooth);
+            apply_str(accents, "clipboard", &mut self.accents.clipboard);
             apply_str(accents, "custom", &mut self.accents.custom);
             apply_str(accents, "action", &mut self.accents.action);
         }
@@ -198,6 +356,10 @@ impl ColorsConfig {
             accent_bluetooth: parse_hex_color(
                 &self.accents.bluetooth,
                 "colors.accents.bluetooth",
+            )?,
+            accent_clipboard: parse_hex_color(
+                &self.accents.clipboard,
+                "colors.accents.clipboard",
             )?,
             accent_custom: parse_hex_color(&self.accents.custom, "colors.accents.custom")?,
             accent_action: parse_hex_color(&self.accents.action, "colors.accents.action")?,
@@ -277,6 +439,7 @@ pub struct AccentColors {
     pub windows: String,
     pub wifi: String,
     pub bluetooth: String,
+    pub clipboard: String,
     pub custom: String,
     pub action: String,
 }
@@ -289,6 +452,7 @@ impl Default for AccentColors {
             windows: "#ff7a57".into(),
             wifi: "#5cd6b3".into(),
             bluetooth: "#6ba8ff".into(),
+            clipboard: "#faad8a".into(),
             custom: "#ffb86b".into(),
             action: "#fa8f5c".into(),
         }
@@ -298,11 +462,16 @@ impl Default for AccentColors {
 pub fn parse_hex_rgb_u8(value: &str) -> Option<(u8, u8, u8)> {
     let hex = value.trim().strip_prefix('#').unwrap_or(value.trim());
     let (r, g, b) = match hex.len() {
-        6 => (
-            u8::from_str_radix(&hex[0..2], 16).ok()?,
-            u8::from_str_radix(&hex[2..4], 16).ok()?,
-            u8::from_str_radix(&hex[4..6], 16).ok()?,
-        ),
+        6 | 8 => {
+            if hex.len() == 8 && u8::from_str_radix(&hex[6..8], 16).is_err() {
+                return None;
+            }
+            (
+                u8::from_str_radix(&hex[0..2], 16).ok()?,
+                u8::from_str_radix(&hex[2..4], 16).ok()?,
+                u8::from_str_radix(&hex[4..6], 16).ok()?,
+            )
+        }
         3 => {
             let expand = |s: &str| u8::from_str_radix(s, 16).ok().map(|n| n * 17);
             (expand(&hex[0..1])?, expand(&hex[1..2])?, expand(&hex[2..3])?)
@@ -368,6 +537,7 @@ pub struct KeybindsConfig {
     pub accept_completion: KeyList,
     pub undo_completion: KeyList,
     pub clear_query: KeyList,
+    pub help: KeyList,
     #[serde(default = "default_true")]
     pub number_shortcuts: bool,
 }
@@ -387,6 +557,7 @@ impl Default for KeybindsConfig {
             accept_completion: KeyList::of(&["Right", "KP_Right"]),
             undo_completion: KeyList::of(&["Left", "KP_Left"]),
             clear_query: KeyList::of(&["Ctrl+u"]),
+            help: KeyList::of(&["F1", "question"]),
             number_shortcuts: true,
         }
     }
@@ -419,6 +590,7 @@ impl KeybindsConfig {
                 "keybinds.undo_completion",
             )?,
             clear_query: compile_key_list(&self.clear_query.0, "keybinds.clear_query")?,
+            help: compile_key_list(&self.help.0, "keybinds.help")?,
             number_shortcuts: self.number_shortcuts,
         })
     }
@@ -482,6 +654,7 @@ pub struct CompiledKeybinds {
     pub accept_completion: KeyBinding,
     pub undo_completion: KeyBinding,
     pub clear_query: KeyBinding,
+    pub help: KeyBinding,
     pub number_shortcuts: bool,
 }
 
@@ -540,6 +713,7 @@ fn parse_key_combo(spec: &str, field: &str) -> Result<KeyCombo, String> {
         "space" => "space",
         "backspace" => "BackSpace",
         "del" | "delete" => "Delete",
+        "?" => "question",
         _ => key_part,
     };
     let keyval = gdk::keys::Key::from_name(canonical);
@@ -562,11 +736,39 @@ fn parse_key_combo(spec: &str, field: &str) -> Result<KeyCombo, String> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MainMenuEntry {
+    #[serde(alias = "menu")]
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "title", skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<String>,
+}
+
+fn deserialize_main_menu<'de, D>(deserializer: D) -> Result<Vec<MainMenuEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum EntryOrName {
+        Name(String),
+        Obj(MainMenuEntry),
+    }
+    let items: Vec<EntryOrName> = Vec::deserialize(deserializer)?;
+    Ok(items
+        .into_iter()
+        .map(|item| match item {
+            EntryOrName::Name(name) => MainMenuEntry {
+                name,
+                label: None,
+                icon: None,
+                accent: None,
+            },
+            EntryOrName::Obj(entry) => entry,
+        })
+        .collect())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,13 +799,13 @@ impl MenuLayout {
 pub struct InputPromptConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "input_prompt", skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "input_placeholder", skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<String>,
     #[serde(default, alias = "initial", skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, alias = "secret", skip_serializing_if = "is_false")]
     pub password: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_empty: bool,
@@ -638,13 +840,13 @@ pub struct MenuConfig {
     pub on_open: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub loading_animation: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "input_prompt", skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "input_placeholder", skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<String>,
     #[serde(default, alias = "initial", skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, alias = "secret", skip_serializing_if = "is_false")]
     pub password: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_empty: bool,
@@ -869,13 +1071,13 @@ pub struct SubmenuConfig {
     pub on_open: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loading_animation: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "input_prompt", skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "input_placeholder", skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<String>,
     #[serde(default, alias = "initial", skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, alias = "secret", skip_serializing_if = "is_false")]
     pub password: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_empty: bool,
@@ -1075,13 +1277,13 @@ pub struct ActionObject {
     pub options: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "input_prompt", skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "input_placeholder", skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<String>,
     #[serde(default, alias = "initial", skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, alias = "secret", skip_serializing_if = "is_false")]
     pub password: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_empty: bool,
@@ -1100,6 +1302,12 @@ pub struct ConfigStore {
 
 impl ConfigStore {
     pub fn open() -> Result<Self, String> {
+        if let Some(override_dir) = env::var_os("RECIRCLES_CONFIG_DIR")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            return Ok(Self { dir: override_dir });
+        }
         let base = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
@@ -1120,7 +1328,15 @@ impl ConfigStore {
     }
 
     pub fn menu_path(&self, name: &str) -> PathBuf {
-        self.dir.join(format!("{name}.json"))
+        let primary = self.dir.join(format!("{name}.json"));
+        if primary.is_file() {
+            return primary;
+        }
+        let nested = self.dir.join("menus").join(format!("{name}.json"));
+        if nested.is_file() {
+            return nested;
+        }
+        primary
     }
 
     pub fn themes_dir(&self) -> PathBuf {
@@ -1161,7 +1377,8 @@ impl ConfigStore {
 
         let _ = fs::create_dir_all(self.themes_dir());
 
-        let raw_value: serde_json::Value = serde_json::from_str(&text)
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let raw_value: serde_json::Value = serde_json::from_str(text)
             .map_err(|err| format!("Invalid config in {}: {err}", path.display()))?;
         let mut config: AppConfig = serde_json::from_value(raw_value.clone())
             .map_err(|err| format!("Invalid config in {}: {err}", path.display()))?;
@@ -1213,26 +1430,28 @@ impl ConfigStore {
     }
 
     pub fn list_custom_menus(&self) -> Vec<String> {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return Vec::new();
-        };
         let mut names = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        for dir in [self.dir.clone(), self.dir.join("menus")] {
+            let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
-            if file_name == CONFIG_FILENAME {
-                continue;
-            }
-            let Some(stem) = file_name.strip_suffix(".json") else {
-                continue;
-            };
-            if validate_custom_name(stem).is_ok() {
-                names.push(stem.to_owned());
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if file_name == CONFIG_FILENAME {
+                    continue;
+                }
+                let Some(stem) = file_name.strip_suffix(".json") else {
+                    continue;
+                };
+                if validate_custom_name(stem).is_ok() && !names.iter().any(|n| n == stem) {
+                    names.push(stem.to_owned());
+                }
             }
         }
         names.sort();
@@ -1249,7 +1468,8 @@ impl ConfigStore {
                 format!("Could not read menu {name:?} at {}: {err}", path.display())
             }
         })?;
-        let menu: MenuConfig = serde_json::from_str(&text)
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let menu: MenuConfig = serde_json::from_str(text)
             .map_err(|err| format!("Invalid menu JSON in {}: {err}", path.display()))?;
         menu.validate()?;
         Ok(menu)
@@ -1311,6 +1531,7 @@ impl ConfigStore {
                     name: entry_name,
                     label: None,
                     icon: Some(icon.to_owned()),
+                    accent: None,
                 });
             }
             self.save_config(&config)?;
@@ -1803,6 +2024,7 @@ fn pin_menu_entry(config: &mut AppConfig, name: &str, icon: Option<String>) {
             name: name.to_owned(),
             label: None,
             icon,
+            accent: None,
         });
     }
 }
@@ -1945,6 +2167,7 @@ pub fn parse_builtin(name: &str) -> Option<Mode> {
         "windows" | "alt-tab" => Some(Mode::Windows),
         "wifi" | "wi-fi" => Some(Mode::Wifi),
         "bluetooth" | "bt" => Some(Mode::Bluetooth),
+        "clipboard" | "clip" => Some(Mode::Clipboard),
         "settings" => Some(Mode::Settings),
         _ => None,
     }
@@ -1957,6 +2180,7 @@ pub fn builtin_name(mode: Mode) -> Option<&'static str> {
         Mode::Windows => Some("windows"),
         Mode::Wifi => Some("wifi"),
         Mode::Bluetooth => Some("bluetooth"),
+        Mode::Clipboard => Some("clipboard"),
         Mode::Settings => Some("settings"),
         Mode::Home | Mode::Custom => None,
     }
@@ -1993,7 +2217,10 @@ pub fn expand_command_input(command: &str, input: Option<&str>) -> String {
         return command.to_owned();
     };
     let quoted = shell_quote(value);
-    command.replace("{input}", &quoted).replace("{}", &quoted)
+    command
+        .replace("{{input}}", &quoted)
+        .replace("{input}", &quoted)
+        .replace("{}", &quoted)
 }
 
 pub fn run_command_with_input(command: &str, input: Option<&str>) -> Result<(), String> {
@@ -2131,7 +2358,7 @@ mod tests {
         let mut custom = loaded;
         custom.main_menu.pop();
         store.save_config(&custom).unwrap();
-        assert_eq!(store.load_config().unwrap().main_menu.len(), 5);
+        assert_eq!(store.load_config().unwrap().main_menu.len(), 6);
 
         store.generate_default_config(true).unwrap();
         assert_eq!(store.load_config().unwrap(), AppConfig::default());
@@ -2153,26 +2380,26 @@ mod tests {
             .unwrap();
         assert!(store.menu_path("power").is_file());
         let cfg = store.load_config().unwrap();
-        assert_eq!(cfg.main_menu.len(), 7);
-        assert_eq!(cfg.main_menu[6].name, "power");
-        assert_eq!(cfg.main_menu[6].icon.as_deref(), Some("system-shutdown"));
+        assert_eq!(cfg.main_menu.len(), 8);
+        assert_eq!(cfg.main_menu[7].name, "power");
+        assert_eq!(cfg.main_menu[7].icon.as_deref(), Some("system-shutdown"));
 
         // Remove only from main menu keeps known menu file intact.
         store.remove_menu("power", true).unwrap();
         assert!(store.menu_path("power").is_file());
-        assert_eq!(store.load_config().unwrap().main_menu.len(), 6);
+        assert_eq!(store.load_config().unwrap().main_menu.len(), 7);
         assert!(store.load_menu("power").is_ok());
 
         // Promote existing known menu back to main menu.
         store
             .add_menu("power", None, Some("system-shutdown-symbolic"))
             .unwrap();
-        assert_eq!(store.load_config().unwrap().main_menu.len(), 7);
+        assert_eq!(store.load_config().unwrap().main_menu.len(), 8);
 
         // Manual deletion is auto-pruned on next config load.
         fs::remove_file(store.menu_path("power")).unwrap();
         let pruned = store.load_config().unwrap();
-        assert_eq!(pruned.main_menu.len(), 6);
+        assert_eq!(pruned.main_menu.len(), 7);
         let disk_text = fs::read_to_string(store.config_path()).unwrap();
         assert!(!disk_text.contains("power"));
 
@@ -2182,12 +2409,12 @@ mod tests {
             .unwrap();
         store.remove_menu("power", false).unwrap();
         assert!(!store.menu_path("power").exists());
-        assert_eq!(store.load_config().unwrap().main_menu.len(), 6);
+        assert_eq!(store.load_config().unwrap().main_menu.len(), 7);
 
         // Built-in menus can be removed from main menu only with --main-menu.
         assert!(store.remove_menu("windows", false).is_err());
         store.remove_menu("windows", true).unwrap();
-        assert_eq!(store.load_config().unwrap().main_menu.len(), 5);
+        assert_eq!(store.load_config().unwrap().main_menu.len(), 6);
 
         fs::remove_dir_all(dir).unwrap();
         fs::remove_dir_all(src_dir).unwrap();
@@ -2278,9 +2505,27 @@ mod tests {
         assert!(!partial.appearance.animations);
         assert!(!partial.appearance.animation_3d);
         assert!(default.appearance.animation_3d);
-        assert!(!partial.appearance.translucent);
-        assert!(partial.appearance.blur);
+        assert_eq!(partial.appearance.translucency, 0);
+        assert_eq!(partial.appearance.blur, DEFAULT_BLUR);
         assert_eq!(partial.appearance.overflow_layout, OverflowLayout::Box);
+
+        // Numeric translucency/blur and legacy booleans
+        let pct: AppearanceConfig =
+            serde_json::from_str(r#"{"translucency":85,"blur":140}"#).unwrap();
+        assert_eq!(pct.translucency, 85);
+        assert_eq!(pct.blur, 100);
+        let leg_true: AppearanceConfig =
+            serde_json::from_str(r#"{"translucent":true,"blur":true}"#).unwrap();
+        assert_eq!(leg_true.translucency, DEFAULT_TRANSLUCENCY);
+        assert_eq!(leg_true.blur, DEFAULT_BLUR);
+        let leg_false: AppearanceConfig =
+            serde_json::from_str(r#"{"translucent":false,"blur":false}"#).unwrap();
+        assert_eq!(leg_false.translucency, 0);
+        assert_eq!(leg_false.blur, 0);
+        assert_eq!(linear_blur_params(0, 1.0), None);
+        let (s50, _) = linear_blur_params(50, 1.0).unwrap();
+        let (s100, _) = linear_blur_params(100, 1.0).unwrap();
+        assert!((s50 * 2.0 - s100).abs() < 1e-6);
         let rings: AppConfig =
             serde_json::from_str(r#"{"appearance":{"overflow_layout":"rings"}}"#).unwrap();
         assert_eq!(rings.appearance.overflow_layout, OverflowLayout::Rings);

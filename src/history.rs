@@ -6,12 +6,14 @@ use std::io::{self, BufWriter, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
 pub struct History {
     directory: PathBuf,
     apps: BTreeMap<OsString, u64>,
     paths: BTreeMap<OsString, u64>,
+    path_recency: BTreeMap<OsString, u64>,
 }
 
 impl History {
@@ -30,6 +32,14 @@ impl History {
 
     pub fn reset() -> io::Result<()> {
         Self::reset_dir(&Self::state_dir()?)
+    }
+
+    pub fn reset_in_place(&mut self) -> io::Result<()> {
+        Self::reset_dir(&self.directory)?;
+        self.apps.clear();
+        self.paths.clear();
+        self.path_recency.clear();
+        Ok(())
     }
 
     pub(crate) fn reset_dir(directory: &Path) -> io::Result<()> {
@@ -70,6 +80,7 @@ impl History {
             directory,
             apps: BTreeMap::new(),
             paths: BTreeMap::new(),
+            path_recency: BTreeMap::new(),
         };
         let bytes = match fs::read(history.directory.join("usage")) {
             Ok(bytes) => bytes,
@@ -89,12 +100,22 @@ impl History {
                 .and_then(|n| n.parse().ok())
                 .ok_or_else(invalid)?;
             let (kind, key) = record[tab + 1..].split_first().ok_or_else(invalid)?;
-            let table = match kind {
-                b'a' => &mut history.apps,
-                b'p' => &mut history.paths,
+            match kind {
+                b'a' => {
+                    history.apps.insert(OsString::from_vec(key.to_vec()), value);
+                }
+                b'p' => {
+                    history.paths.insert(OsString::from_vec(key.to_vec()), value);
+                }
+                b'r' => {
+                    let entry = history
+                        .path_recency
+                        .entry(OsString::from_vec(key.to_vec()))
+                        .or_default();
+                    *entry = (*entry).max(value);
+                }
                 _ => return Err(invalid()),
-            };
-            table.insert(OsString::from_vec(key.to_vec()), value);
+            }
         }
         Ok(history)
     }
@@ -115,6 +136,10 @@ impl History {
         self.paths.get(path.as_os_str()).copied().unwrap_or(0)
     }
 
+    pub(crate) fn path_recency(&self, path: &Path) -> u64 {
+        self.path_recency.get(path.as_os_str()).copied().unwrap_or(0)
+    }
+
     pub(crate) fn record_path(&mut self, path: &Path) -> io::Result<()> {
         self.record(path.as_os_str(), false)
     }
@@ -129,19 +154,30 @@ impl History {
         let lock = Self::writable_options().open(self.directory.join("usage.lock"))?;
         lock.lock()?;
         let mut latest = Self::from_dir(self.directory.clone())?;
-        let table = if app {
-            &mut latest.apps
+        if app {
+            let count = latest.apps.entry(key.to_owned()).or_default();
+            *count = count.saturating_add(1);
         } else {
-            &mut latest.paths
-        };
-        let count = table.entry(key.to_owned()).or_default();
-        *count = count.saturating_add(1);
+            let count = latest.paths.entry(key.to_owned()).or_default();
+            *count = count.saturating_add(1);
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let max_prev = latest.path_recency.values().copied().max().unwrap_or(0);
+            let seq = now_ms.max(max_prev.saturating_add(1));
+            latest.path_recency.insert(key.to_owned(), seq);
+        }
 
         let pending = self.directory.join("usage.pending");
         let mut writer = BufWriter::new(Self::writable_options().truncate(true).open(&pending)?);
-        for (kind, table) in [('a', &latest.apps), ('p', &latest.paths)] {
-            for (key, count) in table {
-                write!(writer, "{count}\t{kind}")?;
+        for (kind, table) in [
+            ('a', &latest.apps),
+            ('p', &latest.paths),
+            ('r', &latest.path_recency),
+        ] {
+            for (key, value) in table {
+                write!(writer, "{value}\t{kind}")?;
                 writer.write_all(key.as_bytes())?;
                 writer.write_all(&[0])?;
             }
@@ -189,8 +225,18 @@ mod tests {
         History::reset_dir(&dir).unwrap();
         assert!(!dir.exists());
 
-        let reloaded = History::from_dir(dir).unwrap();
+        let reloaded = History::from_dir(dir.clone()).unwrap();
         assert_eq!(reloaded.app_count("app.desktop"), 0);
         assert_eq!(reloaded.path_count(path), 0);
+
+        let mut active = History::from_dir(dir.clone()).unwrap();
+        active.record_app("app.desktop").unwrap();
+        active.record_path(path).unwrap();
+        assert_eq!(active.app_count("app.desktop"), 1);
+        assert_eq!(active.path_count(path), 1);
+        active.reset_in_place().unwrap();
+        assert_eq!(active.app_count("app.desktop"), 0);
+        assert_eq!(active.path_count(path), 0);
+        assert!(!dir.exists());
     }
 }

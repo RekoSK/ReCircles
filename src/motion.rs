@@ -25,22 +25,6 @@ impl Spring {
         }
     }
 
-    fn advance(&mut self, dt: f64) -> bool {
-        // Closed-form damped spring, independent of the monitor refresh rate.
-        let offset = self.value - self.goal;
-        let b = (self.velocity + 15.0 * offset) / 21.0;
-        let (sin, cos) = (21.0 * dt).sin_cos();
-        let decay = (-15.0 * dt).exp();
-        let wave = offset * cos + b * sin;
-        self.value = self.goal + decay * wave;
-        self.velocity = decay * (21.0 * (b * cos - offset * sin) - 15.0 * wave);
-        if (self.value - self.goal).abs() < 0.0005 && self.velocity.abs() < 0.01 {
-            *self = Self::at(self.goal);
-            return false;
-        }
-        true
-    }
-
     fn advance_critical(&mut self, dt: f64, omega: f64) -> bool {
         // Closed-form critically damped spring (damping = 1.0): zero overshoot,
         // velocity-preserving on mid-flight reversals, independent of refresh rate.
@@ -160,7 +144,9 @@ impl Slot {
             i += 1;
             incoming || face.opacity > 0.0
         });
-        moving | self.focus.advance_critical(dt, 26.0) | self.pop.advance(dt)
+        moving
+            | self.focus.advance_critical(dt, 44.0)
+            | self.pop.advance_critical(dt, 44.0)
     }
 }
 
@@ -458,7 +444,8 @@ impl LoadingSpin {
             (moving, handoff)
         } else {
             let depth_blend = 1.0 - (-14.0 * dt).exp();
-            let moving = self.settle.advance(dt) | ease(&mut self.depth, 0.0, depth_blend);
+            let moving = self.settle.advance_critical(dt, 20.0)
+                | ease(&mut self.depth, 0.0, depth_blend);
             (moving, false)
         };
         if moving && !handoff {
@@ -1255,11 +1242,11 @@ impl Motion {
             self.loading.engage();
             loading_moving |= self.loading.advance(dt, false);
         }
-        let mut moving = self.opening.advance(dt)
+        let mut moving = self.opening.advance_critical(dt, 32.0)
             | panel_moving
             | self.list_rows.advance_critical(dt, 22.0)
-            | self.input_focus[0].advance_critical(dt, 26.0)
-            | self.input_focus[1].advance_critical(dt, 26.0)
+            | self.input_focus[0].advance_critical(dt, 44.0)
+            | self.input_focus[1].advance_critical(dt, 44.0)
             | ease(&mut self.seam, self.seam_goal, layout_blend)
             | loading_moving
             | self.empty.advance(dt);

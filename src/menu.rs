@@ -1,4 +1,6 @@
-use crate::{apps, bluetooth, config, files, history::History, ring, settings, wifi, windows};
+use crate::{
+    apps, bluetooth, clipboard, config, files, history::History, ring, settings, wifi, windows,
+};
 
 pub const PAGE_SIZE: usize = 8;
 pub const GRID_COLUMNS: usize = 4;
@@ -14,6 +16,7 @@ pub enum Mode {
     Windows,
     Wifi,
     Bluetooth,
+    Clipboard,
     Settings,
     Custom,
 }
@@ -27,6 +30,7 @@ impl Mode {
             Self::Windows => "Alt-Tab",
             Self::Wifi => "Wi-Fi",
             Self::Bluetooth => "Bluetooth",
+            Self::Clipboard => "Clipboard",
             Self::Settings => "Settings",
         }
     }
@@ -50,6 +54,7 @@ pub enum Target {
     Window(windows::Window),
     Wifi(wifi::WifiItem),
     Bluetooth(bluetooth::BluetoothItem),
+    Clipboard(clipboard::ClipboardEntry),
     Settings(settings::SettingsItem),
 }
 
@@ -65,6 +70,7 @@ impl Target {
             Self::Window(window) => window.title.clone(),
             Self::Wifi(item) => item.label.clone(),
             Self::Bluetooth(item) => item.label.clone(),
+            Self::Clipboard(item) => item.label().to_owned(),
             Self::Settings(item) => item.label.clone(),
         }
     }
@@ -76,6 +82,7 @@ impl Target {
             Self::Mode(Mode::Apps) => Icon::Applications,
             Self::Mode(Mode::Wifi) => Icon::Wifi,
             Self::Mode(Mode::Bluetooth) => Icon::Bluetooth,
+            Self::Mode(Mode::Clipboard) => Icon::Clipboard,
             Self::Mode(Mode::Settings) => Icon::Settings,
             Self::Mode(_) => Icon::Windows,
             Self::HomeEntry(entry) => match entry.builtin {
@@ -84,6 +91,7 @@ impl Target {
                 Some(Mode::Windows) => Icon::Windows,
                 Some(Mode::Wifi) => Icon::Wifi,
                 Some(Mode::Bluetooth) => Icon::Bluetooth,
+                Some(Mode::Clipboard) => Icon::Clipboard,
                 Some(Mode::Settings) => Icon::Settings,
                 _ => Icon::CustomMenu,
             },
@@ -96,6 +104,11 @@ impl Target {
             Self::Window(_) => Icon::Window,
             Self::Wifi(item) => item.icon,
             Self::Bluetooth(item) => item.icon,
+            Self::Clipboard(clipboard::ClipboardEntry::ClearHistory)
+            | Self::Clipboard(clipboard::ClipboardEntry::ConfirmClear) => Icon::Forget,
+            Self::Clipboard(clipboard::ClipboardEntry::CancelClear) => Icon::ToggleOff,
+            Self::Clipboard(item) if item.is_image() => Icon::Image,
+            Self::Clipboard(_) => Icon::Clipboard,
             Self::Settings(item) => item.icon,
         }
     }
@@ -119,6 +132,7 @@ impl Target {
             Self::Window(window) => Some(window.title.as_str()),
             Self::Wifi(item) => Some(item.label.as_str()),
             Self::Bluetooth(item) => Some(item.label.as_str()),
+            Self::Clipboard(item) => Some(item.label()),
             Self::Settings(item) => Some(item.label.as_str()),
         }
         .filter(|name| !name.is_empty())
@@ -395,6 +409,7 @@ impl Menu {
                 }
                 Target::Wifi(item) if !item.detail.is_empty() => item.detail.clone(),
                 Target::Bluetooth(item) if !item.detail.is_empty() => item.detail.clone(),
+                Target::Clipboard(item) if !item.detail().is_empty() => item.detail().to_owned(),
                 Target::Settings(item) if !item.detail.is_empty() => item.detail.clone(),
                 _ => entry.label(),
             };
@@ -408,22 +423,25 @@ impl Menu {
         match (self.mode, self.query.is_empty(), self.entries.is_empty()) {
             (Mode::Home, _, _) => String::new(),
             (Mode::Files, true, true) => "Type a folder path to get started".into(),
-            (Mode::Files, true, false) => "Frequent folders · Type a path".into(),
+            (Mode::Files, true, false) => "Recent folders · Type a path".into(),
+            (Mode::Apps, true, true) => "No applications found · Press Esc to go back".into(),
             (Mode::Apps, true, false) => "Type an application name".into(),
-            (Mode::Windows, true, true) => "No open windows".into(),
+            (Mode::Windows, true, true) => "No open windows · Press Esc to go back".into(),
             (Mode::Windows, true, false) => "Search by window title or app".into(),
-            (Mode::Wifi, true, true) => "No Wi-Fi networks".into(),
+            (Mode::Wifi, true, true) => "No Wi-Fi networks · Select Rescan or press Esc".into(),
             (Mode::Wifi, true, false) => "Type a network name".into(),
-            (Mode::Bluetooth, true, true) => "No Bluetooth devices".into(),
+            (Mode::Bluetooth, true, true) => "No Bluetooth devices · Select Scan or press Esc".into(),
             (Mode::Bluetooth, true, false) => "Type a device name".into(),
-            (Mode::Settings, true, true) => "No options".into(),
+            (Mode::Clipboard, true, true) => "Clipboard is empty · Copy text or an image to save it".into(),
+            (Mode::Clipboard, true, false) => "Click to copy · Right-click to delete".into(),
+            (Mode::Settings, true, true) => "No options here · Press Esc to go back".into(),
             (Mode::Settings, true, false) => "Type to filter settings".into(),
             (Mode::Custom, true, true) => String::new(),
             (Mode::Custom, true, false) if self.uses_list() => {
                 "Click to choose · Esc to go back".into()
             }
             (Mode::Custom, true, false) => "Type to filter".into(),
-            (_, _, true) => "No matches".into(),
+            (_, _, true) => "No matches · Edit search or press Backspace".into(),
             _ => String::new(),
         }
     }
@@ -497,6 +515,15 @@ pub fn bluetooth_matches(items: &[bluetooth::BluetoothItem], query: &str) -> Vec
         })
         .cloned()
         .map(Target::Bluetooth)
+        .collect()
+}
+
+pub fn clipboard_matches(items: &[clipboard::ClipboardEntry], query: &str) -> Vec<Target> {
+    items
+        .iter()
+        .filter(|item| item.matches_query(query))
+        .cloned()
+        .map(Target::Clipboard)
         .collect()
 }
 

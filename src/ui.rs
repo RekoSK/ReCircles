@@ -1,14 +1,17 @@
 use crate::{
     apps,
     bluetooth::{self, BluetoothAction, BluetoothState, BluetoothView, PairPrompt},
-    blur::Blur,
+    blur::{Backdrop, Blur},
+    clipboard::{self, ClipboardEntry, ClipboardItem},
     config::{self, AppConfig, CompiledKeybinds, ConfigStore, StartTarget},
     files,
     history::History,
     menu::{self, Menu, Mode, Target},
     motion::Motion,
     ring::{self, Geometry, Palette},
-    settings::{self, AppearanceToggle, ColorField, KeybindField, SettingsAction, SettingsView},
+    settings::{
+        self, AppearanceToggle, ColorField, KeybindField, SettingsAction, SettingsView, SliderField,
+    },
     wifi::{self, WifiAction, WifiState, WifiView},
     windows,
 };
@@ -481,8 +484,11 @@ enum InputCallback {
 
 struct ActiveInputPrompt {
     title: String,
+    placeholder: String,
     text: String,
+    error: Option<String>,
     password: bool,
+    reveal_password: bool,
     allow_empty: bool,
     selected_button: Option<usize>,
     pressed_button: Option<usize>,
@@ -527,6 +533,10 @@ struct Picker {
     custom_request_id: Cell<u64>,
     input_prompt: RefCell<Option<ActiveInputPrompt>>,
     last_input_state: RefCell<Option<ring::explorer::InputState>>,
+    slider: RefCell<Option<ring::explorer::SliderState>>,
+    slider_original_value: Cell<Option<u8>>,
+    last_slider_state: RefCell<Option<ring::explorer::SliderState>>,
+    show_help: Cell<bool>,
     menu: RefCell<Menu>,
     history: RefCell<History>,
     apps: RefCell<Option<Vec<apps::App>>>,
@@ -535,6 +545,9 @@ struct Picker {
     wifi_stack: RefCell<Vec<WifiView>>,
     bt_state: RefCell<Option<BluetoothState>>,
     bt_stack: RefCell<Vec<BluetoothView>>,
+    clipboard_items: RefCell<Option<Vec<ClipboardItem>>>,
+    clipboard_confirm_clear: Cell<bool>,
+    clipboard_thumbs: RefCell<HashMap<String, Option<gtk::gdk_pixbuf::Pixbuf>>>,
     settings_stack: RefCell<Vec<SettingsView>>,
     key_capture: Cell<Option<KeybindField>>,
     network_scanning: Cell<bool>,
@@ -548,6 +561,7 @@ struct Picker {
     scroll: RefCell<ScrollPager>,
     thumb_grab: Cell<Option<f64>>,
     color_drag: Cell<Option<ColorDrag>>,
+    backdrop: RefCell<Option<Backdrop>>,
     ticking: Cell<bool>,
     painted_bounds: Cell<Option<cairo::RectangleInt>>,
     hover_position: Cell<Option<(f64, f64)>>,
@@ -555,10 +569,24 @@ struct Picker {
     animation_3d: Cell<bool>,
     high_contrast: Cell<bool>,
     solid: Cell<bool>,
+    translucency: Cell<u8>,
+    blur_pct: Cell<u8>,
     blur_enabled: Cell<bool>,
+    ui_scale: Cell<f64>,
 }
 
-fn compute_appearance_flags(appearance: &config::AppearanceConfig) -> (bool, bool, bool, bool, bool) {
+struct AppearanceFlags {
+    animate: bool,
+    animation_3d: bool,
+    high_contrast: bool,
+    solid: bool,
+    translucency: u8,
+    blur_pct: u8,
+    blur_enabled: bool,
+    ui_scale: f64,
+}
+
+fn compute_appearance_flags(appearance: &config::AppearanceConfig) -> AppearanceFlags {
     let settings = gtk::Settings::default();
     let animate = appearance.animations
         && settings
@@ -570,11 +598,27 @@ fn compute_appearance_flags(appearance: &config::AppearanceConfig) -> (bool, boo
         || settings
             .and_then(|s| s.gtk_theme_name())
             .is_some_and(|s| s.to_ascii_lowercase().contains("highcontrast"));
-    let solid = !appearance.translucent
+    let solid = appearance.translucency == 0
         || high_contrast
         || std::env::var_os("RECIRCLES_REDUCED_TRANSPARENCY").is_some();
-    let blur_enabled = appearance.blur && !solid;
-    (animate, animation_3d, high_contrast, solid, blur_enabled)
+    let translucency = if solid { 0 } else { appearance.translucency.min(100) };
+    let blur_pct = if solid { 0 } else { appearance.blur.min(100) };
+    let blur_enabled = blur_pct > 0 && !solid;
+    let ui_scale = if appearance.scale.is_finite() {
+        appearance.scale.clamp(0.6, 2.0)
+    } else {
+        1.0
+    };
+    AppearanceFlags {
+        animate,
+        animation_3d,
+        high_contrast,
+        solid,
+        translucency,
+        blur_pct,
+        blur_enabled,
+        ui_scale,
+    }
 }
 
 #[derive(Default)]
@@ -614,6 +658,9 @@ impl Picker {
         }
 
         let area = gtk::DrawingArea::new();
+        if let Some(a) = area.accessible() {
+            a.set_name("ReCircles Launcher");
+        }
         area.add_events(
             gdk::EventMask::ENTER_NOTIFY_MASK
                 | gdk::EventMask::LEAVE_NOTIFY_MASK
@@ -639,8 +686,10 @@ impl Picker {
         overlay.set_overlay_pass_through(&input, true);
         window.add(&overlay);
 
-        let (animate, animation_3d, high_contrast, solid, blur_enabled) =
-            compute_appearance_flags(&config.appearance);
+        ring::set_font_family(&config.appearance.font);
+        let flags = compute_appearance_flags(&config.appearance);
+        // Capture the clean desktop backdrop BEFORE mapping the overlay window.
+        let captured_backdrop = Backdrop::capture_monitor(monitor);
         let home_targets = store.home_targets(&config);
         let menu = Menu::home_with(home_targets, config.appearance.overflow_layout);
         let standalone = start.is_some();
@@ -665,6 +714,10 @@ impl Picker {
             custom_request_id: Cell::new(0),
             input_prompt: RefCell::new(None),
             last_input_state: RefCell::new(None),
+            slider: RefCell::new(None),
+            slider_original_value: Cell::new(None),
+            last_slider_state: RefCell::new(None),
+            show_help: Cell::new(false),
             menu: RefCell::new(menu),
             history: RefCell::new(history),
             apps: RefCell::new(None),
@@ -673,6 +726,9 @@ impl Picker {
             wifi_stack: RefCell::new(Vec::new()),
             bt_state: RefCell::new(None),
             bt_stack: RefCell::new(Vec::new()),
+            clipboard_items: RefCell::new(None),
+            clipboard_confirm_clear: Cell::new(false),
+            clipboard_thumbs: RefCell::new(HashMap::new()),
             settings_stack: RefCell::new(Vec::new()),
             key_capture: Cell::new(None),
             network_scanning: Cell::new(false),
@@ -686,34 +742,46 @@ impl Picker {
             scroll: RefCell::new(ScrollPager::default()),
             thumb_grab: Cell::new(None),
             color_drag: Cell::new(None),
+            backdrop: RefCell::new(captured_backdrop),
             ticking: Cell::new(false),
             painted_bounds: Cell::new(None),
             hover_position: Cell::new(None),
-            animate: Cell::new(animate),
-            animation_3d: Cell::new(animation_3d),
-            high_contrast: Cell::new(high_contrast),
-            solid: Cell::new(solid),
-            blur_enabled: Cell::new(blur_enabled),
+            animate: Cell::new(flags.animate),
+            animation_3d: Cell::new(flags.animation_3d),
+            high_contrast: Cell::new(flags.high_contrast),
+            solid: Cell::new(flags.solid),
+            translucency: Cell::new(flags.translucency),
+            blur_pct: Cell::new(flags.blur_pct),
+            blur_enabled: Cell::new(flags.blur_enabled),
+            ui_scale: Cell::new(flags.ui_scale),
         });
         picker.connect();
         picker
+    }
+
+    fn sync_appearance_flags(&self, appearance: &config::AppearanceConfig) {
+        ring::set_font_family(&appearance.font);
+        let flags = compute_appearance_flags(appearance);
+        self.animate.set(flags.animate);
+        self.animation_3d.set(flags.animation_3d);
+        self.high_contrast.set(flags.high_contrast);
+        self.solid.set(flags.solid);
+        self.translucency.set(flags.translucency);
+        self.blur_pct.set(flags.blur_pct);
+        self.blur_enabled.set(flags.blur_enabled);
+        self.ui_scale.set(flags.ui_scale);
+        self.painted_bounds.set(None);
     }
 
     fn apply_config(&self, new_config: AppConfig) -> Result<(), String> {
         let palette = new_config.colors.to_palette()?;
         let keybinds = new_config.keybinds.compile()?;
         self.store.save_config(&new_config)?;
-        let (animate, animation_3d, high_contrast, solid, blur_enabled) =
-            compute_appearance_flags(&new_config.appearance);
         let overflow_layout = new_config.appearance.overflow_layout;
+        self.sync_appearance_flags(&new_config.appearance);
         self.config.replace(new_config);
         self.palette.set(palette);
         self.keybinds.replace(keybinds);
-        self.animate.set(animate);
-        self.animation_3d.set(animation_3d);
-        self.high_contrast.set(high_contrast);
-        self.solid.set(solid);
-        self.blur_enabled.set(blur_enabled);
         self.menu.borrow_mut().set_overflow_layout(overflow_layout);
         self.painted_bounds.set(None);
         Ok(())
@@ -764,13 +832,44 @@ impl Picker {
         }
     }
 
+    fn load_clipboard_thumb(self: &Rc<Self>, id: &str) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+        if let Some(cached) = self.clipboard_thumbs.borrow().get(id) {
+            return cached.clone();
+        }
+        // Mark pending so we spawn only one decode worker per image entry.
+        self.clipboard_thumbs.borrow_mut().insert(id.to_owned(), None);
+        let id_owned = id.to_owned();
+        let max_px = 64 * self.area.scale_factor().max(1);
+        let p = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let decode_id = id_owned.clone();
+            let bytes = gio::spawn_blocking(move || clipboard::decode_bytes(&decode_id).ok())
+                .await
+                .ok()
+                .flatten();
+            let pixbuf = bytes
+                .as_deref()
+                .and_then(|raw| clipboard::thumbnail_from_bytes(raw, max_px));
+            p.clipboard_thumbs
+                .borrow_mut()
+                .insert(id_owned, pixbuf);
+            if p.menu.borrow().mode == Mode::Clipboard {
+                p.refresh();
+            }
+        });
+        None
+    }
+
     fn refresh(self: &Rc<Self>) {
-        let has_input = self.input_prompt.borrow().is_some();
+        let has_prompt = self.input_prompt.borrow().is_some();
+        let has_slider = self.slider.borrow().is_some();
+        let has_input = has_prompt || has_slider;
         let selected_btn = self
             .input_prompt
             .borrow()
             .as_ref()
-            .and_then(|pr| pr.selected_button);
+            .and_then(|pr| pr.selected_button)
+            .or_else(|| self.slider.borrow().as_ref().and_then(|s| s.selected_button));
         let menu = self.menu.borrow();
         let items = menu
             .visible()
@@ -788,6 +887,9 @@ impl Picker {
                     }
                     Target::Bluetooth(item) if !item.theme_icon.is_empty() => {
                         self.load_icon(&item.theme_icon)
+                    }
+                    Target::Clipboard(item) => {
+                        item.image_id().and_then(|id| self.load_clipboard_thumb(id))
                     }
                     Target::Settings(item) if !item.theme_icon.is_empty() => {
                         self.load_icon(&item.theme_icon)
@@ -817,12 +919,18 @@ impl Picker {
             .selected
             .filter(|_| !has_input && !self.file_search_pending(mode));
         drop(menu);
-        if loading {
-            self.loading_accent.set(self.loading_accent_for(mode));
-        }
-        if has_input {
+        self.loading_accent.set(Some(self.mode_accent(mode)));
+        if has_prompt {
             self.sync_input_snapshot();
         }
+        if has_slider {
+            self.sync_slider_snapshot();
+        }
+        let slider_animating = self
+            .slider
+            .borrow()
+            .as_ref()
+            .is_some_and(ring::explorer::SliderState::is_animating);
         let moving = {
             let mut motion = self.motion.borrow_mut();
             if has_input {
@@ -841,6 +949,7 @@ impl Picker {
             motion.set_loading(loading_3d, animate)
                 | motion.set_empty(empty || loading_2d, loading_2d, animate)
                 | motion.update(items, selected, animate)
+                | (slider_animating && animate)
         };
         self.redraw(moving);
     }
@@ -861,14 +970,17 @@ impl Picker {
             .map(|(s, e)| ((s.max(0) as usize).min(char_count), (e.max(0) as usize).min(char_count)));
         Some(ring::explorer::InputState {
             title: pr.title.clone(),
+            placeholder: pr.placeholder.clone(),
             text: pr.text.clone(),
+            error: pr.error.clone(),
             password: pr.password,
+            reveal_password: pr.reveal_password,
             cursor,
             selection,
             selected_button: pr.selected_button,
             pressed_button: pr.pressed_button,
             shortcuts: self.keybinds.borrow().number_shortcuts,
-            accent: self.palette.get().accent_action,
+            accent: self.mode_accent(self.menu.borrow().mode),
             color: pr.color,
         })
     }
@@ -877,6 +989,61 @@ impl Picker {
         if let Some(state) = self.current_input_state() {
             self.last_input_state.replace(Some(state));
         }
+    }
+
+    fn sync_slider_snapshot(&self) {
+        if let Some(s) = self.slider.borrow().clone() {
+            self.last_slider_state.replace(Some(s));
+        }
+    }
+
+    fn open_slider(self: &Rc<Self>, field: SliderField) {
+        self.last_input_state.replace(None);
+        let current = field.get(&self.config.borrow().appearance);
+        let shortcuts = self.keybinds.borrow().number_shortcuts;
+        let accent = self.palette.get().accent_custom;
+        self.slider_original_value.set(Some(current));
+        self.slider.replace(Some(ring::explorer::SliderState::new(
+            field, current, shortcuts, accent,
+        )));
+        self.hover_position.set(None);
+        self.thumb_grab.set(None);
+        self.color_drag.set(None);
+        self.sync_slider_snapshot();
+        self.refresh();
+    }
+
+    fn apply_slider_live(&self, field: SliderField, value: u8) {
+        {
+            let mut cfg = self.config.borrow_mut();
+            field.set(&mut cfg.appearance, value);
+        }
+        let appearance = self.config.borrow().appearance.clone();
+        self.sync_appearance_flags(&appearance);
+        self.sync_slider_snapshot();
+    }
+
+    fn save_slider(self: &Rc<Self>) {
+        let Some(s) = self.slider.borrow_mut().take() else {
+            return;
+        };
+        self.slider_original_value.set(None);
+        let val = s.value;
+        let field = s.field;
+        self.mutate_settings_config(
+            |cfg| field.set(&mut cfg.appearance, val),
+            format!("{} saved ({val}%)", field.label()),
+        );
+    }
+
+    fn cancel_slider(self: &Rc<Self>) {
+        let Some(s) = self.slider.borrow_mut().take() else {
+            return;
+        };
+        if let Some(orig) = self.slider_original_value.take() {
+            self.apply_slider_live(s.field, orig);
+        }
+        self.refresh();
     }
 
     fn damage_rect(&self) -> Option<cairo::RectangleInt> {
@@ -918,6 +1085,10 @@ impl Picker {
             let started = glib::monotonic_time();
             let mapped_at_start = self.window.is_mapped();
             self.area.add_tick_callback(move |_, clock| {
+                if mapped_at_start && !p.window.is_visible() {
+                    p.ticking.set(false);
+                    return glib::ControlFlow::Break;
+                }
                 let now = clock.frame_time();
                 let refresh_us = clock
                     .current_timings()
@@ -925,8 +1096,30 @@ impl Picker {
                     .map_or(0, |interval| interval.get() as i64);
                 let dt = tick_dt(&previous, now, started, mapped_at_start, refresh_us);
                 let mut moving = p.motion.borrow_mut().advance(dt);
+                if let Some(s) = p.slider.borrow_mut().as_mut() {
+                    let reduced = !p.animate.get();
+                    moving |= s.step(dt, reduced);
+                }
+                if p.slider.borrow().is_some() {
+                    p.sync_slider_snapshot();
+                }
                 if let Some(position) = p.hover_position.get() {
-                    if p.input_prompt.borrow().is_some() {
+                    if p.slider.borrow().is_some() {
+                        let bounds = p.box_bounds();
+                        let hit_track = bounds.is_some_and(|b| b.hit_slider_track(position));
+                        let hit_btn = bounds.and_then(|b| b.hit_input_button(position));
+                        let mut slider = p.slider.borrow_mut();
+                        if let Some(s) = slider.as_mut() {
+                            if s.hovered != hit_track {
+                                s.hovered = hit_track;
+                                moving = true;
+                            }
+                            if !s.dragging && s.selected_button != hit_btn {
+                                s.selected_button = hit_btn;
+                                moving |= p.motion.borrow_mut().select_input_button(hit_btn);
+                            }
+                        }
+                    } else if p.input_prompt.borrow().is_some() {
                         let hit_btn = p.box_bounds().and_then(|b| b.hit_input_button(position));
                         let mut prompt = p.input_prompt.borrow_mut();
                         if let Some(pr) = prompt.as_mut()
@@ -957,11 +1150,12 @@ impl Picker {
 
     fn geometry(&self) -> Option<Geometry> {
         let (x, y) = self.anchor.get()?;
-        Some(Geometry::new(
+        Some(Geometry::new_scaled(
             self.area.allocated_width() as f64,
             self.area.allocated_height() as f64,
             x,
             y,
+            self.ui_scale.get(),
         ))
     }
 
@@ -971,7 +1165,9 @@ impl Picker {
         if motion.loading_pose().is_some() {
             return None;
         }
-        let has_input = self.input_prompt.borrow().is_some();
+        let has_prompt = self.input_prompt.borrow().is_some();
+        let has_slider = self.slider.borrow().is_some();
+        let has_input = has_prompt || has_slider;
         let uses_list = menu.uses_list() && (!menu.entries.is_empty() || !menu.query.is_empty());
         if !has_input && !menu.uses_box() && !uses_list && motion.panel_mix() <= 0.001 {
             return None;
@@ -981,11 +1177,12 @@ impl Picker {
         } else {
             !menu.query.is_empty()
         };
-        let is_color_picker = self
-            .input_prompt
-            .borrow()
-            .as_ref()
-            .map_or_else(
+        let is_slider = has_slider
+            || (!has_prompt
+                && self.last_input_state.borrow().is_none()
+                && self.last_slider_state.borrow().is_some());
+        let is_color_picker = !is_slider
+            && self.input_prompt.borrow().as_ref().map_or_else(
                 || {
                     self.last_input_state
                         .borrow()
@@ -999,17 +1196,21 @@ impl Picker {
             self.area.allocated_height() as f64,
         );
         let anchor = self.anchor.get()?;
-        Some(if is_color_picker {
-            ring::explorer::Bounds::new_with_input_height(
-                size,
-                anchor,
-                has_query,
-                &motion,
-                ring::explorer::COLOR_INPUT_H,
-            )
+        let input_h = if is_color_picker {
+            ring::explorer::COLOR_INPUT_H
+        } else if is_slider {
+            ring::explorer::SLIDER_INPUT_H
         } else {
-            ring::explorer::Bounds::new(size, anchor, has_query, &motion)
-        })
+            ring::explorer::INPUT_H
+        };
+        Some(ring::explorer::Bounds::new_scaled_with_input_height(
+            size,
+            anchor,
+            has_query,
+            &motion,
+            input_h,
+            self.ui_scale.get(),
+        ))
     }
 
     fn pointer_angle(&self, (x, y): (f64, f64)) -> Option<f64> {
@@ -1017,7 +1218,7 @@ impl Picker {
     }
 
     fn hit(&self, position: (f64, f64)) -> Option<usize> {
-        if self.input_prompt.borrow().is_some() {
+        if self.input_prompt.borrow().is_some() || self.slider.borrow().is_some() {
             return None;
         }
         let (uses_list, uses_box, total) = {
@@ -1062,6 +1263,45 @@ impl Picker {
     fn hover(self: &Rc<Self>, position: Option<(f64, f64)>) {
         let previous = self.hover_position.replace(position);
         if position.is_none() && previous.is_none() {
+            return;
+        }
+        if self.slider.borrow().is_some() {
+            let bounds = self.box_bounds();
+            let hit_track = position.is_some_and(|pos| bounds.is_some_and(|b| b.hit_slider_track(pos)));
+            let hit_btn = position.and_then(|pos| bounds?.hit_input_button(pos));
+            let (changed, btn_changed) = {
+                let mut slider = self.slider.borrow_mut();
+                if let Some(s) = slider.as_mut() {
+                    let h_changed = s.hovered != hit_track;
+                    s.hovered = hit_track;
+                    let b_changed = !s.dragging && s.selected_button != hit_btn;
+                    if b_changed {
+                        s.selected_button = hit_btn;
+                    }
+                    (h_changed || b_changed, b_changed)
+                } else {
+                    (false, false)
+                }
+            };
+            if !changed {
+                return;
+            }
+            self.sync_slider_snapshot();
+            let animate = self.animate.get();
+            let mut moving = animate;
+            if btn_changed {
+                let mut motion = self.motion.borrow_mut();
+                moving |= motion.select_input_button(hit_btn) && animate;
+                if !animate {
+                    motion.advance(10.0);
+                }
+            }
+            if !animate
+                && let Some(s) = self.slider.borrow_mut().as_mut()
+            {
+                s.step(10.0, true);
+            }
+            self.redraw(moving);
             return;
         }
         if self.input_prompt.borrow().is_some() {
@@ -1182,17 +1422,21 @@ impl Picker {
             Mode::Windows => self.windows.borrow().is_none(),
             Mode::Wifi => self.wifi_state.borrow().is_none() || self.network_scanning.get(),
             Mode::Bluetooth => self.bt_state.borrow().is_none() || self.network_scanning.get(),
+            Mode::Clipboard => self.clipboard_items.borrow().is_none(),
             Mode::Custom => self.custom_loading.get(),
         }
     }
 
-    fn loading_accent_for(&self, mode: Mode) -> Option<ring::Rgb> {
+    fn mode_accent(&self, mode: Mode) -> ring::Rgb {
         let palette = self.palette.get();
         match mode {
-            Mode::Wifi => Some(palette.accent_wifi),
-            Mode::Bluetooth => Some(palette.accent_bluetooth),
-            Mode::Custom | Mode::Settings => Some(palette.accent_custom),
-            _ => None,
+            Mode::Files => palette.accent_files,
+            Mode::Apps => palette.accent_apps,
+            Mode::Windows => palette.accent_windows,
+            Mode::Wifi => palette.accent_wifi,
+            Mode::Bluetooth => palette.accent_bluetooth,
+            Mode::Clipboard => palette.accent_clipboard,
+            Mode::Home | Mode::Custom | Mode::Settings => palette.accent_custom,
         }
     }
 
@@ -1246,14 +1490,29 @@ impl Picker {
                 let clip_rects = clip_rects_from_context(cr);
                 // Skip unrelated partial exposes (such as the invisible Entry
                 // at (0, 0)) that do not touch the picker at all.
-                if let (Some(painted), Some(curr), Some(rects)) =
-                    (p.painted_bounds.get(), current_rect, clip_rects.as_deref())
+                if !p.show_help.get()
+                    && let (Some(painted), Some(curr), Some(rects)) =
+                        (p.painted_bounds.get(), current_rect, clip_rects.as_deref())
                     && !clip_rects_intersect(rects, curr)
                     && !clip_rects_intersect(rects, painted)
                 {
                     return glib::Propagation::Stop;
                 }
-                let blur_wanted = p.blur_enabled.get();
+                let translucency = p.translucency.get();
+                let blur_pct = p.blur_pct.get();
+                let blurred_backdrop = if blur_pct > 0 && translucency > 0 && !p.high_contrast.get()
+                {
+                    p.backdrop.borrow_mut().as_mut().and_then(|bd| {
+                        bd.blurred(
+                            blur_pct,
+                            p.area.allocated_width() as f64,
+                            p.area.allocated_height() as f64,
+                        )
+                    })
+                } else {
+                    None
+                };
+                let blur_wanted = p.blur_enabled.get() && blurred_backdrop.is_none();
                 let mut binding = blur.borrow_mut();
                 match (blur_wanted, binding.as_ref()) {
                     (false, Some(Some(_))) | (true, Some(None)) => {
@@ -1302,32 +1561,56 @@ impl Picker {
                     page: (menu.pages() > 1).then(|| (menu.page() + 1, menu.pages())),
                     high_contrast: p.high_contrast.get(),
                     solid: p.solid.get(),
+                    translucency,
+                    blur: blur_pct,
                     blur_available,
-                    loading_accent: p.loading_accent.get(),
+                    backdrop: blurred_backdrop.as_ref(),
+                    loading_accent: p
+                        .loading_accent
+                        .get()
+                        .or_else(|| Some(p.mode_accent(menu.mode))),
                 };
                 let result = match bounds {
                     Some(bounds) => {
                         let motion_ref = p.motion.borrow();
-                        let has_input = p.input_prompt.borrow().is_some();
+                        let has_prompt = p.input_prompt.borrow().is_some();
+                        let has_slider = p.slider.borrow().is_some();
+                        let has_input = has_prompt || has_slider;
+                        let has_snapshot = p.last_input_state.borrow().is_some()
+                            || p.last_slider_state.borrow().is_some();
                         let uses_list = menu.uses_list()
                             && (!menu.entries.is_empty() || !menu.query.is_empty());
                         let draw_as_input = has_input
                             || (!menu.uses_box()
                                 && !uses_list
                                 && motion_ref.input_mix() > 0.001
-                                && p.last_input_state.borrow().is_some())
+                                && has_snapshot)
                             || (motion_ref.input_mix()
                                 > motion_ref.box_mix().max(motion_ref.list_mix())
-                                && p.last_input_state.borrow().is_some());
+                                && has_snapshot);
                         let draw_as_list = !draw_as_input
                             && (uses_list || motion_ref.list_mix() > motion_ref.box_mix());
                         drop(motion_ref);
                         if draw_as_input {
-                            let state = p
-                                .current_input_state()
-                                .or_else(|| p.last_input_state.borrow().clone())
-                                .unwrap();
-                            ring::explorer::draw_input(cr, bounds, &view, &state)
+                            if has_slider
+                                || (!has_prompt
+                                    && p.last_input_state.borrow().is_none()
+                                    && p.last_slider_state.borrow().is_some())
+                            {
+                                let state = p
+                                    .slider
+                                    .borrow()
+                                    .clone()
+                                    .or_else(|| p.last_slider_state.borrow().clone())
+                                    .unwrap();
+                                ring::explorer::draw_slider(cr, bounds, &view, &state)
+                            } else {
+                                let state = p
+                                    .current_input_state()
+                                    .or_else(|| p.last_input_state.borrow().clone())
+                                    .unwrap();
+                                ring::explorer::draw_input(cr, bounds, &view, &state)
+                            }
                         } else if draw_as_list {
                             ring::explorer::draw_list(
                                 cr,
@@ -1361,6 +1644,21 @@ impl Picker {
                     eprintln!("ReCircles could not draw the picker: {err}");
                     cairo::Region::create()
                 });
+                if p.show_help.get() {
+                    let viewport = (
+                        p.area.allocated_width() as f64,
+                        p.area.allocated_height() as f64,
+                    );
+                    if let Ok(help_region) = ring::draw_help_overlay(
+                        cr,
+                        &g,
+                        viewport,
+                        &view,
+                        &p.config.borrow().keybinds,
+                    ) {
+                        let _ = region.union(&help_region);
+                    }
+                }
                 if let Some(effect) = effect {
                     effect.update(&region);
                 }
@@ -1370,12 +1668,16 @@ impl Picker {
                     p.area.allocated_width(),
                     p.area.allocated_height(),
                 );
-                p.painted_bounds.set(next_painted_bounds(
-                    p.painted_bounds.get(),
-                    current_rect,
-                    clip_rects.as_deref(),
-                    full_surface,
-                ));
+                if p.show_help.get() {
+                    p.painted_bounds.set(Some(full_surface));
+                } else {
+                    p.painted_bounds.set(next_painted_bounds(
+                        p.painted_bounds.get(),
+                        current_rect,
+                        clip_rects.as_deref(),
+                        full_surface,
+                    ));
+                }
             } else {
                 p.painted_bounds.set(None);
             }
@@ -1383,6 +1685,27 @@ impl Picker {
         });
         let p = self.clone();
         self.area.connect_motion_notify_event(move |_, event| {
+            if p.slider.borrow().as_ref().is_some_and(|s| s.dragging) {
+                if let Some(bounds) = p.box_bounds() {
+                    let reduced = !p.animate.get();
+                    let update = {
+                        let mut slider = p.slider.borrow_mut();
+                        if let Some(s) = slider.as_mut() {
+                            let (val, exact, overshoot) =
+                                bounds.slider_drag_value(event.position(), s.grab_offset_x);
+                            s.set_dragged(val, exact, overshoot, reduced);
+                            Some((s.field, val))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((field, val)) = update {
+                        p.apply_slider_live(field, val);
+                        p.queue_dirty();
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
             if let Some(drag) = p.color_drag.get() {
                 if let Some(bounds) = p.box_bounds() {
                     match drag {
@@ -1412,8 +1735,71 @@ impl Picker {
         });
         let p = self.clone();
         self.area.connect_button_press_event(move |_, event| {
+            if p.show_help.get() {
+                p.show_help.set(false);
+                p.painted_bounds.set(None);
+                p.queue_dirty();
+                return glib::Propagation::Stop;
+            }
+            if p.slider.borrow().is_some() {
+                if event.button() == 1
+                    && let Some(bounds) = p.box_bounds()
+                {
+                    if bounds.hit_slider_track(event.position()) {
+                        let reduced = !p.animate.get();
+                        let update = {
+                            let mut slider = p.slider.borrow_mut();
+                            if let Some(s) = slider.as_mut() {
+                                let grab_offset =
+                                    bounds.slider_grab_offset(event.position(), s.visual_value);
+                                s.dragging = true;
+                                s.hovered = true;
+                                s.grab_offset_x = grab_offset;
+                                s.selected_button = None;
+                                s.pressed_button = None;
+                                let (val, exact, overshoot) =
+                                    bounds.slider_drag_value(event.position(), grab_offset);
+                                s.set_dragged(val, exact, overshoot, reduced);
+                                Some((s.field, val))
+                            } else {
+                                None
+                            }
+                        };
+                        p.motion.borrow_mut().select_input_button(None);
+                        if let Some((field, val)) = update {
+                            p.apply_slider_live(field, val);
+                            p.redraw(p.animate.get());
+                        }
+                        return glib::Propagation::Stop;
+                    }
+                    let hit_btn = bounds.hit_input_button(event.position());
+                    if let Some(s) = p.slider.borrow_mut().as_mut() {
+                        s.selected_button = hit_btn;
+                        s.pressed_button = hit_btn;
+                    }
+                    p.refresh();
+                }
+                return glib::Propagation::Stop;
+            }
             if p.input_prompt.borrow().is_some() {
                 if event.button() == 1 {
+                    let is_password = p
+                        .input_prompt
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|pr| pr.password && pr.color.is_none());
+                    if is_password
+                        && p.box_bounds()
+                            .is_some_and(|b| b.hit_input_eye(event.position()))
+                    {
+                        if let Some(pr) = p.input_prompt.borrow_mut().as_mut() {
+                            pr.reveal_password = !pr.reveal_password;
+                        }
+                        p.sync_input_snapshot();
+                        p.queue_dirty();
+                        p.input.grab_focus();
+                        return glib::Propagation::Stop;
+                    }
                     let is_color = p
                         .input_prompt
                         .borrow()
@@ -1479,6 +1865,47 @@ impl Picker {
         });
         let p = self.clone();
         self.area.connect_button_release_event(move |_, event| {
+            if p.slider.borrow().is_some() {
+                let was_dragging = p.slider.borrow().as_ref().is_some_and(|s| s.dragging);
+                if was_dragging {
+                    let reduced = !p.animate.get();
+                    let hovered = p
+                        .box_bounds()
+                        .is_some_and(|b| b.hit_slider_track(event.position()));
+                    if let Some(s) = p.slider.borrow_mut().as_mut() {
+                        s.hovered = hovered;
+                        s.end_drag(reduced);
+                    }
+                    p.sync_slider_snapshot();
+                    p.redraw(!reduced);
+                    return glib::Propagation::Stop;
+                }
+                if event.button() == 1 {
+                    let hit_btn = p
+                        .box_bounds()
+                        .and_then(|b| b.hit_input_button(event.position()));
+                    let pressed_btn = p
+                        .slider
+                        .borrow_mut()
+                        .as_mut()
+                        .and_then(|s| s.pressed_button.take());
+                    if let Some(btn) = pressed_btn {
+                        if hit_btn == Some(btn) {
+                            if btn == 0 {
+                                p.save_slider();
+                            } else {
+                                p.cancel_slider();
+                            }
+                        } else {
+                            p.refresh();
+                        }
+                    } else if p.dismiss_at(event.position()) {
+                        p.cancel_slider();
+                        gtk::main_quit();
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
             if p.input_prompt.borrow().is_some() {
                 if event.button() == 1 {
                     if p.color_drag.take().is_some() {
@@ -1534,6 +1961,46 @@ impl Picker {
         });
         let p = self.clone();
         self.area.connect_scroll_event(move |_, event| {
+            if p.slider.borrow().is_some() {
+                let dir: i16 = match event.direction() {
+                    gdk::ScrollDirection::Up | gdk::ScrollDirection::Right => 1,
+                    gdk::ScrollDirection::Down | gdk::ScrollDirection::Left => -1,
+                    gdk::ScrollDirection::Smooth => {
+                        let (_, dy) = event.delta();
+                        if dy < -0.05 {
+                            1
+                        } else if dy > 0.05 {
+                            -1
+                        } else {
+                            0
+                        }
+                    }
+                    _ => 0,
+                };
+                if dir != 0 {
+                    let reduced = !p.animate.get();
+                    let delta = if event.state().contains(gdk::ModifierType::SHIFT_MASK) {
+                        dir * 10
+                    } else {
+                        dir * 5
+                    };
+                    let update = {
+                        let mut slider = p.slider.borrow_mut();
+                        if let Some(s) = slider.as_mut()
+                            && s.step_by(delta, reduced)
+                        {
+                            Some((s.field, s.value))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((field, val)) = update {
+                        p.apply_slider_live(field, val);
+                        p.redraw(!reduced);
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
             if p.input_prompt.borrow().is_some() {
                 let is_color = p
                     .input_prompt
@@ -1627,6 +2094,7 @@ impl Picker {
                         return;
                     }
                     pr.text = text.into();
+                    pr.error = None;
                     if let Some(cp) = pr.color.as_mut()
                         && let Some((r, g, b)) = config::parse_hex_rgb_u8(&pr.text)
                     {
@@ -1691,20 +2159,62 @@ impl Picker {
         if let Some(field) = self.key_capture.get() {
             return self.handle_key_capture(field, event);
         }
+        if self.slider.borrow().is_some() {
+            return self.key_in_slider(event);
+        }
         if self.input_prompt.borrow().is_some() {
             return self.key_in_input_prompt(event);
         }
         let pressed = event.keyval();
         let state = event.state();
         let kb = self.keybinds.borrow().clone();
+        // Toggle or dismiss Help overlay (F1 anytime; '?' when not actively typing a query)
+        let help_matched = kb.help.matches(event);
+        let is_plain_question = pressed == key::question && !state.contains(Mod::CONTROL_MASK);
+        if help_matched && (!is_plain_question || self.menu.borrow().query.is_empty()) {
+            let next = !self.show_help.get();
+            self.show_help.set(next);
+            self.painted_bounds.set(None);
+            self.queue_dirty();
+            return glib::Propagation::Stop;
+        }
+        if self.show_help.get() {
+            if kb.back.matches(event) || pressed == key::Escape {
+                self.show_help.set(false);
+                self.painted_bounds.set(None);
+                self.queue_dirty();
+                return glib::Propagation::Stop;
+            }
+            self.show_help.set(false);
+            self.painted_bounds.set(None);
+            self.queue_dirty();
+            return glib::Propagation::Stop;
+        }
+        // Ctrl+BackSpace deletes the last word/path segment backward in search
+        if pressed == key::BackSpace
+            && state.contains(Mod::CONTROL_MASK)
+            && !self.composing.get()
+        {
+            let cur = self.menu.borrow().query.clone();
+            if !cur.is_empty() {
+                let trimmed = cur.trim_end_matches(['/', ' ']);
+                let next = match trimmed.rfind(['/', ' ']) {
+                    Some(pos) => cur[..=pos].to_owned(),
+                    None => String::new(),
+                };
+                self.set_input(&next);
+                return glib::Propagation::Stop;
+            }
+        }
         let accept_completion = kb.accept_completion.matches(event);
         let undo_completion = kb.undo_completion.matches(event);
         let tab = matches!(pressed, key::Tab | key::ISO_Left_Tab);
         if self.composing.get() && (tab || accept_completion || undo_completion) {
             return glib::Propagation::Proceed;
         }
-        let (mode, query, completed) = {
+        let (mode, prev_query, completed) = {
             let mut menu = self.menu.borrow_mut();
+            let prev_query = menu.query.clone();
             let completed = if self.file_search_pending(menu.mode) {
                 None
             } else if accept_completion && self.can_suggest(&menu.query) {
@@ -1716,27 +2226,26 @@ impl Picker {
             if !event.is_modifier() {
                 menu.end_completion();
             }
-            (menu.mode, menu.query.clone(), completed)
+            (menu.mode, prev_query, completed)
         };
         if let Some(text) = completed {
-            // The menu already holds the completed query and its selected result.
-            if text != query {
-                self.push_back(&query);
+            // Capture the pre-completion query for Esc/Back and refilter results to match the completed text.
+            if text != prev_query {
+                self.push_back(&prev_query);
             }
             self.set_input(&text);
-            let completed_folder = {
-                let menu = self.menu.borrow();
-                menu.selected.is_some_and(|index| {
-                    matches!(menu.visible().get(index), Some(Target::File(file)) if file.is_dir)
-                })
-            };
-            if completed_folder {
-                self.filter();
-            } else {
+            self.filter();
+            if mode != Mode::Files {
+                let mut menu = self.menu.borrow_mut();
+                if !menu.visible().is_empty() && menu.selected.is_none() {
+                    menu.selected = Some(0);
+                }
+                drop(menu);
                 self.refresh();
             }
             return glib::Propagation::Stop;
         }
+        let query = prev_query;
         if undo_completion && self.can_suggest(&query) {
             if mode == Mode::Files {
                 if let Some(parent) = files::parent_query(&query) {
@@ -1752,7 +2261,7 @@ impl Picker {
                     }
                     self.set_input(&text);
                     self.typing_in_search.set(!text.is_empty());
-                    self.refresh();
+                    self.filter();
                     return glib::Propagation::Stop;
                 }
             }
@@ -1837,6 +2346,120 @@ impl Picker {
             return glib::Propagation::Proceed;
         }
         self.refresh();
+        glib::Propagation::Stop
+    }
+
+    fn key_in_slider(self: &Rc<Self>, event: &gdk::EventKey) -> glib::Propagation {
+        use gdk::ModifierType as Mod;
+        let pressed = event.keyval();
+        let state = event.state();
+        let kb = self.keybinds.borrow().clone();
+        let shift = state.contains(Mod::SHIFT_MASK);
+        let ctrl_or_alt = state.contains(Mod::CONTROL_MASK) || state.contains(Mod::MOD1_MASK);
+
+        if kb.home.matches(event) {
+            self.cancel_slider();
+            if self.standalone {
+                gtk::main_quit();
+            } else {
+                self.enter(Mode::Home);
+            }
+            return glib::Propagation::Stop;
+        }
+
+        if kb.number_shortcuts
+            && !state.intersects(Mod::SUPER_MASK | Mod::META_MASK)
+            && ctrl_or_alt
+            && let Some(index) = number_key(event)
+        {
+            match index {
+                0 => self.save_slider(),
+                1 => self.cancel_slider(),
+                _ => {}
+            }
+            return glib::Propagation::Stop;
+        }
+
+        let selected_btn = self.slider.borrow().as_ref().and_then(|s| s.selected_button);
+        if kb.back.matches(event)
+            || pressed == key::Escape
+            || ((kb.activate.matches(event) || matches!(pressed, key::Return | key::KP_Enter))
+                && selected_btn == Some(1))
+        {
+            self.cancel_slider();
+            return glib::Propagation::Stop;
+        }
+        if kb.activate.matches(event) || matches!(pressed, key::Return | key::KP_Enter) {
+            self.save_slider();
+            return glib::Propagation::Stop;
+        }
+
+        if matches!(
+            pressed,
+            key::Tab | key::ISO_Left_Tab | key::Up | key::Down | key::KP_Up | key::KP_Down
+        ) {
+            let reverse = matches!(pressed, key::ISO_Left_Tab | key::Up | key::KP_Up)
+                || (pressed == key::Tab && shift);
+            let next_btn = match (selected_btn, reverse) {
+                (None, false) => Some(0),
+                (Some(0), false) => Some(1),
+                (Some(1), false) => None,
+                (None, true) => Some(1),
+                (Some(1), true) => Some(0),
+                (Some(0), true) => None,
+                _ => None,
+            };
+            if let Some(s) = self.slider.borrow_mut().as_mut() {
+                s.selected_button = next_btn;
+            }
+            self.sync_slider_snapshot();
+            let animate = self.animate.get();
+            let mut motion = self.motion.borrow_mut();
+            let moving = motion.select_input_button(next_btn) && animate;
+            if !animate {
+                motion.advance(10.0);
+            }
+            drop(motion);
+            self.redraw(moving);
+            return glib::Propagation::Stop;
+        }
+
+        let reduced = !self.animate.get();
+        let update = {
+            let mut slider = self.slider.borrow_mut();
+            if let Some(s) = slider.as_mut() {
+                let changed = match pressed {
+                    key::Left | key::KP_Left => s.step_by(if shift { -10 } else { -1 }, reduced),
+                    key::Right | key::KP_Right => s.step_by(if shift { 10 } else { 1 }, reduced),
+                    key::Page_Down | key::KP_Page_Down => s.step_by(-10, reduced),
+                    key::Page_Up | key::KP_Page_Up => s.step_by(10, reduced),
+                    key::Home | key::KP_Home => {
+                        if s.value != 0 {
+                            s.set_stepped(0, reduced);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    key::End | key::KP_End => {
+                        if s.value != 100 {
+                            s.set_stepped(100, reduced);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                changed.then_some((s.field, s.value))
+            } else {
+                None
+            }
+        };
+        if let Some((field, val)) = update {
+            self.apply_slider_live(field, val);
+            self.redraw(!reduced);
+        }
         glib::Propagation::Stop
     }
 
@@ -1967,13 +2590,21 @@ impl Picker {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or(fallback_title);
         let default_text = cfg.default.unwrap_or_default();
+        let placeholder = cfg.placeholder.unwrap_or_default();
+        self.last_slider_state.replace(None);
         self.hover_position.set(None);
         self.thumb_grab.set(None);
         self.color_drag.set(None);
+        if let Some(a) = self.input.accessible() {
+            a.set_name(&title);
+        }
         self.input_prompt.replace(Some(ActiveInputPrompt {
             title,
+            placeholder,
             text: default_text.clone(),
+            error: None,
             password: cfg.password,
+            reveal_password: false,
             allow_empty: cfg.allow_empty,
             selected_button: None,
             pressed_button: None,
@@ -2018,6 +2649,7 @@ impl Picker {
             let (r, g, b) = cp.to_rgb();
             let hex = config::format_hex_rgb(r, g, b);
             pr.text = hex.clone();
+            pr.error = None;
             hex
         };
         self.set_input(&hex);
@@ -2038,6 +2670,7 @@ impl Picker {
             let (r, g, b) = cp.to_rgb();
             let hex = config::format_hex_rgb(r, g, b);
             pr.text = hex.clone();
+            pr.error = None;
             hex
         };
         self.set_input(&hex);
@@ -2051,6 +2684,9 @@ impl Picker {
         let Some(active) = self.input_prompt.borrow_mut().take() else {
             return;
         };
+        if let Some(a) = self.input.accessible() {
+            a.set_name("Search ReCircles");
+        }
         self.menu.borrow_mut().query = active.saved_query.clone();
         self.set_input(&active.saved_query);
         match active.callback {
@@ -2082,11 +2718,44 @@ impl Picker {
                 pr.text.trim().to_owned()
             };
             if !pr.allow_empty && value.is_empty() {
+                pr.error = Some("Enter a value to continue".into());
                 Err(())
+            } else if let InputCallback::SettingsColorHex(field) = pr.callback
+                && let Err(err) = config::parse_hex_color(&value, field.label())
+            {
+                pr.error = Some(err);
+                Err(())
+            } else if let InputCallback::SettingsKeybind(field) = pr.callback {
+                let trimmed = value.trim();
+                let mut next = self.config.borrow().clone();
+                let list = &mut field.get_mut(&mut next.keybinds).0;
+                if list
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                {
+                    pr.error = Some(format!(
+                        "{trimmed} is already bound to {}",
+                        field.label()
+                    ));
+                    Err(())
+                } else {
+                    list.push(trimmed.to_owned());
+                    match next.keybinds.compile() {
+                        Ok(_) => {
+                            pr.error = None;
+                            Ok(Some(value))
+                        }
+                        Err(err) => {
+                            pr.error = Some(err);
+                            Err(())
+                        }
+                    }
+                }
             } else if matches!(pr.callback, InputCallback::WifiHiddenSsid) {
                 let ssid = value.clone();
                 pr.title = format!("{ssid} Password");
                 pr.text.clear();
+                pr.error = None;
                 pr.password = true;
                 pr.allow_empty = true;
                 pr.selected_button = None;
@@ -2094,6 +2763,7 @@ impl Picker {
                 pr.callback = InputCallback::WifiHiddenPassword { ssid };
                 Ok(None)
             } else {
+                pr.error = None;
                 Ok(Some(value))
             }
         };
@@ -2116,6 +2786,9 @@ impl Picker {
         let Some(active) = self.input_prompt.borrow_mut().take() else {
             return;
         };
+        if let Some(a) = self.input.accessible() {
+            a.set_name("Search ReCircles");
+        }
         self.menu.borrow_mut().query = active.saved_query.clone();
         self.set_input(&active.saved_query);
 
@@ -2340,6 +3013,15 @@ impl Picker {
             if self.pop_settings_view() {
                 return;
             }
+        }
+        if mode == Mode::Clipboard && self.clipboard_confirm_clear.replace(false) {
+            self.hover_position.set(None);
+            self.scroll.borrow_mut().reset();
+            self.back_stack.borrow_mut().clear();
+            self.menu.borrow_mut().query.clear();
+            self.set_input("");
+            self.filter();
+            return;
         }
         if mode == Mode::Custom {
             let popped_title = {
@@ -2689,6 +3371,10 @@ impl Picker {
         self.wifi_stack.borrow_mut().clear();
         self.bt_stack.borrow_mut().clear();
         self.settings_stack.borrow_mut().clear();
+        self.clipboard_confirm_clear.set(false);
+        self.slider.replace(None);
+        self.slider_original_value.set(None);
+        self.show_help.set(false);
         self.key_capture.set(None);
         self.hover_position.set(None);
         self.scroll.borrow_mut().reset();
@@ -2712,6 +3398,10 @@ impl Picker {
                 Mode::Bluetooth => {
                     self.bt_stack.borrow_mut().push(BluetoothView::Root);
                     self.bt_state.replace(None);
+                }
+                Mode::Clipboard => {
+                    self.clipboard_items.replace(None);
+                    self.clipboard_confirm_clear.set(false);
                 }
                 Mode::Settings => {
                     self.settings_stack.borrow_mut().push(SettingsView::Root);
@@ -2796,14 +3486,40 @@ impl Picker {
                         }
                     });
                 }
+                Mode::Clipboard => {
+                    self.reload_clipboard();
+                }
                 _ => (),
             }
         } else {
             self.windows.replace(None);
             self.wifi_state.replace(None);
             self.bt_state.replace(None);
+            self.clipboard_items.replace(None);
         }
         self.refresh();
+    }
+
+    fn reload_clipboard(self: &Rc<Self>) {
+        let op_id = self.op_gen.get().wrapping_add(1);
+        self.op_gen.set(op_id);
+        let p = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let result = gio::spawn_blocking(clipboard::list)
+                .await
+                .expect("clipboard worker");
+            if p.op_gen.get() != op_id || p.menu.borrow().mode != Mode::Clipboard {
+                return;
+            }
+            match result {
+                Ok(items) => {
+                    p.provider_error.take();
+                    p.clipboard_items.replace(Some(items));
+                    p.filter();
+                }
+                Err(err) => p.provider_failed(err),
+            }
+        });
     }
 
     fn filter(self: &Rc<Self>) {
@@ -2857,6 +3573,24 @@ impl Picker {
                         idle_message = bluetooth::idle_status(state, &view);
                         let items = bluetooth::build_items(state, &view);
                         menu::bluetooth_matches(&items, &query)
+                    })
+                }
+            }
+            Mode::Clipboard => {
+                if self.clipboard_confirm_clear.get() {
+                    custom_title = Some("Clear Clipboard".into());
+                    idle_message = "Clear all saved clipboard history?".into();
+                    let entries = vec![ClipboardEntry::ConfirmClear, ClipboardEntry::CancelClear];
+                    Some(menu::clipboard_matches(&entries, &query))
+                } else {
+                    custom_title = Some("Clipboard".into());
+                    self.clipboard_items.borrow().as_ref().map(|items| {
+                        let mut entries: Vec<ClipboardEntry> =
+                            items.iter().cloned().map(ClipboardEntry::Item).collect();
+                        if !entries.is_empty() {
+                            entries.push(ClipboardEntry::ClearHistory);
+                        }
+                        menu::clipboard_matches(&entries, &query)
                     })
                 }
             }
@@ -3092,6 +3826,67 @@ impl Picker {
             }
             return;
         }
+        if let Target::Clipboard(entry) = target {
+            match entry {
+                ClipboardEntry::Item(item) => {
+                    if secondary {
+                        let id = item.id.clone();
+                        let p = self.clone();
+                        glib::MainContext::default().spawn_local(async move {
+                            let res = gio::spawn_blocking(move || clipboard::delete_entry(&id))
+                                .await
+                                .expect("clipboard delete worker");
+                            match res {
+                                Ok(()) => {
+                                    p.reload_clipboard();
+                                    p.show_notice("Deleted clipboard entry".into());
+                                }
+                                Err(err) => p.show_notice(err),
+                            }
+                        });
+                    } else {
+                        self.launch_and_quit(|| clipboard::copy_to_clipboard(&item.id));
+                    }
+                }
+                ClipboardEntry::ClearHistory => {
+                    if !secondary {
+                        self.clipboard_confirm_clear.set(true);
+                        self.hover_position.set(None);
+                        self.scroll.borrow_mut().reset();
+                        self.back_stack.borrow_mut().clear();
+                        self.menu.borrow_mut().query.clear();
+                        self.set_input("");
+                        self.filter();
+                    }
+                }
+                ClipboardEntry::ConfirmClear => {
+                    if !secondary {
+                        self.clipboard_confirm_clear.set(false);
+                        let p = self.clone();
+                        glib::MainContext::default().spawn_local(async move {
+                            let res = gio::spawn_blocking(clipboard::clear_history)
+                                .await
+                                .expect("clipboard wipe worker");
+                            match res {
+                                Ok(()) => {
+                                    p.clipboard_thumbs.borrow_mut().clear();
+                                    p.reload_clipboard();
+                                    p.show_notice("Clipboard history cleared".into());
+                                }
+                                Err(err) => p.show_notice(err),
+                            }
+                        });
+                    }
+                }
+                ClipboardEntry::CancelClear => {
+                    if !secondary {
+                        self.clipboard_confirm_clear.set(false);
+                        self.filter();
+                    }
+                }
+            }
+            return;
+        }
         if let Target::Settings(item) = target {
             let action = if secondary {
                 item.secondary_action
@@ -3140,6 +3935,7 @@ impl Picker {
             | Target::CustomItem(_)
             | Target::Wifi(_)
             | Target::Bluetooth(_)
+            | Target::Clipboard(_)
             | Target::Settings(_) => unreachable!(),
         });
     }
@@ -3329,20 +4125,6 @@ impl Picker {
                             "3D Loading: Off"
                         }
                     }
-                    AppearanceToggle::Translucent => {
-                        if !self.config.borrow().appearance.translucent {
-                            "Translucent: On"
-                        } else {
-                            "Translucent: Off"
-                        }
-                    }
-                    AppearanceToggle::Blur => {
-                        if !self.config.borrow().appearance.blur {
-                            "Blur: On"
-                        } else {
-                            "Blur: Off"
-                        }
-                    }
                     AppearanceToggle::HighContrast => {
                         if !self.config.borrow().appearance.high_contrast {
                             "High Contrast: On"
@@ -3365,17 +4147,24 @@ impl Picker {
                         AppearanceToggle::Animation3d => {
                             cfg.appearance.animation_3d = !cfg.appearance.animation_3d;
                         }
-                        AppearanceToggle::Translucent => {
-                            cfg.appearance.translucent = !cfg.appearance.translucent;
-                        }
-                        AppearanceToggle::Blur => {
-                            cfg.appearance.blur = !cfg.appearance.blur;
-                        }
                         AppearanceToggle::HighContrast => {
                             cfg.appearance.high_contrast = !cfg.appearance.high_contrast;
                         }
                     },
                     notice.into(),
+                );
+            }
+            SettingsAction::AdjustSlider(field) => {
+                self.open_slider(field);
+            }
+            SettingsAction::AdjustScale(delta_pct) => {
+                let next_pct = ((self.config.borrow().appearance.scale * 100.0).round() as i32
+                    + i32::from(delta_pct))
+                .clamp(60, 200);
+                let next_scale = f64::from(next_pct) / 100.0;
+                self.mutate_settings_config(
+                    |cfg| cfg.appearance.scale = next_scale,
+                    format!("UI Scale set to {next_pct}%"),
                 );
             }
             SettingsAction::ResetAppearance => {
@@ -3476,6 +4265,12 @@ impl Picker {
                 );
             }
             SettingsAction::ResetAllColors => {
+                if matches!(
+                    self.settings_stack.borrow().last(),
+                    Some(SettingsView::ConfirmResetColors)
+                ) {
+                    self.settings_stack.borrow_mut().pop();
+                }
                 self.mutate_settings_config(
                     |cfg| cfg.colors = config::ColorsConfig::default(),
                     "All colors reset to defaults".into(),
@@ -3531,6 +4326,12 @@ impl Picker {
                 );
             }
             SettingsAction::ResetAllKeybinds => {
+                if matches!(
+                    self.settings_stack.borrow().last(),
+                    Some(SettingsView::ConfirmResetKeybinds)
+                ) {
+                    self.settings_stack.borrow_mut().pop();
+                }
                 self.mutate_settings_config(
                     |cfg| cfg.keybinds = config::KeybindsConfig::default(),
                     "Keybinds reset to defaults".into(),
@@ -3613,6 +4414,10 @@ impl Picker {
                 let Some(name) = name else {
                     return;
                 };
+                let inside_entry_view = matches!(
+                    self.settings_stack.borrow().last(),
+                    Some(SettingsView::MainMenuEntry(_))
+                );
                 self.mutate_settings_config(
                     |cfg| {
                         if index < cfg.main_menu.len() {
@@ -3621,7 +4426,9 @@ impl Picker {
                     },
                     format!("Removed {name} from main menu"),
                 );
-                self.pop_settings_view();
+                if inside_entry_view {
+                    self.pop_settings_view();
+                }
             }
             SettingsAction::AddMainMenuEntry(name) => {
                 let msg = format!("Added {name} to main menu");
@@ -3631,6 +4438,7 @@ impl Picker {
                             name: name.clone(),
                             label: None,
                             icon: None,
+                            accent: None,
                         });
                     },
                     msg,
@@ -3665,10 +4473,24 @@ impl Picker {
                 Err(err) => self.show_notice(err),
             },
             SettingsAction::ResetMainMenu => {
+                if matches!(
+                    self.settings_stack.borrow().last(),
+                    Some(SettingsView::ConfirmResetMainMenu)
+                ) {
+                    self.settings_stack.borrow_mut().pop();
+                }
                 self.mutate_settings_config(
                     |cfg| cfg.main_menu = config::default_main_menu(),
                     "Main menu reset to defaults".into(),
                 );
+            }
+            SettingsAction::ResetMemory => {
+                let result = self.history.borrow_mut().reset_in_place();
+                self.pop_settings_view();
+                match result {
+                    Ok(()) => self.show_notice("Usage memory reset".into()),
+                    Err(err) => self.show_notice(format!("Could not reset memory: {err}")),
+                }
             }
             SettingsAction::ResetAll => {
                 self.mutate_settings_config(
@@ -3764,6 +4586,25 @@ impl Picker {
     fn handle_wifi_action(self: &Rc<Self>, action: WifiAction) {
         match action {
             WifiAction::OpenView(view) => self.push_wifi_view(view),
+            WifiAction::GoBack => {
+                let popped = {
+                    let mut stack = self.wifi_stack.borrow_mut();
+                    if stack.len() > 1 {
+                        stack.pop();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if popped {
+                    self.hover_position.set(None);
+                    self.scroll.borrow_mut().reset();
+                    self.back_stack.borrow_mut().clear();
+                    self.menu.borrow_mut().query.clear();
+                    self.set_input("");
+                    self.filter();
+                }
+            }
             WifiAction::ToggleRadio(enable) => {
                 let busy = if enable {
                     "Turning Wi-Fi on…"
@@ -3888,6 +4729,12 @@ impl Picker {
                 );
             }
             WifiAction::Forget { uuid, name } => {
+                if matches!(
+                    self.wifi_stack.borrow().last(),
+                    Some(WifiView::ConfirmForget { .. })
+                ) {
+                    self.wifi_stack.borrow_mut().pop();
+                }
                 let notice = format!("Forgot {name}");
                 self.run_wifi_task(
                     format!("Forgetting {name}…"),
@@ -4131,6 +4978,25 @@ impl Picker {
     fn handle_bluetooth_action(self: &Rc<Self>, action: BluetoothAction) {
         match action {
             BluetoothAction::OpenView(view) => self.push_bt_view(view),
+            BluetoothAction::GoBack => {
+                let popped = {
+                    let mut stack = self.bt_stack.borrow_mut();
+                    if stack.len() > 1 {
+                        stack.pop();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if popped {
+                    self.hover_position.set(None);
+                    self.scroll.borrow_mut().reset();
+                    self.back_stack.borrow_mut().clear();
+                    self.menu.borrow_mut().query.clear();
+                    self.set_input("");
+                    self.filter();
+                }
+            }
             BluetoothAction::SetPower(enable) => {
                 let busy = if enable {
                     "Turning Bluetooth on…"
@@ -4280,6 +5146,12 @@ impl Picker {
                 );
             }
             BluetoothAction::Remove { mac, name } => {
+                if matches!(
+                    self.bt_stack.borrow().last(),
+                    Some(BluetoothView::ConfirmRemove { .. })
+                ) {
+                    self.bt_stack.borrow_mut().pop();
+                }
                 let notice = format!("Removed {name}");
                 self.run_bt_task(
                     format!("Removing {name}…"),

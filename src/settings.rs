@@ -53,6 +53,7 @@ impl ColorGroup {
                 ColorField::AccentWindows,
                 ColorField::AccentWifi,
                 ColorField::AccentBluetooth,
+                ColorField::AccentClipboard,
                 ColorField::AccentCustom,
                 ColorField::AccentAction,
             ],
@@ -90,6 +91,7 @@ pub enum ColorField {
     AccentWindows,
     AccentWifi,
     AccentBluetooth,
+    AccentClipboard,
     AccentCustom,
     AccentAction,
 }
@@ -116,6 +118,7 @@ impl ColorField {
             Self::AccentWindows => "Windows Accent",
             Self::AccentWifi => "Wi-Fi Accent",
             Self::AccentBluetooth => "Bluetooth Accent",
+            Self::AccentClipboard => "Clipboard Accent",
             Self::AccentCustom => "Custom Accent",
             Self::AccentAction => "Action Accent",
         }
@@ -142,6 +145,7 @@ impl ColorField {
             Self::AccentWindows => "Windows",
             Self::AccentWifi => "Wi-Fi",
             Self::AccentBluetooth => "Bluetooth",
+            Self::AccentClipboard => "Clipboard",
             Self::AccentCustom => "Custom",
             Self::AccentAction => "Action",
         }
@@ -168,6 +172,7 @@ impl ColorField {
             Self::AccentWindows => &colors.accents.windows,
             Self::AccentWifi => &colors.accents.wifi,
             Self::AccentBluetooth => &colors.accents.bluetooth,
+            Self::AccentClipboard => &colors.accents.clipboard,
             Self::AccentCustom => &colors.accents.custom,
             Self::AccentAction => &colors.accents.action,
         }
@@ -194,6 +199,7 @@ impl ColorField {
             Self::AccentWindows => &mut colors.accents.windows,
             Self::AccentWifi => &mut colors.accents.wifi,
             Self::AccentBluetooth => &mut colors.accents.bluetooth,
+            Self::AccentClipboard => &mut colors.accents.clipboard,
             Self::AccentCustom => &mut colors.accents.custom,
             Self::AccentAction => &mut colors.accents.action,
         };
@@ -215,6 +221,7 @@ pub enum KeybindField {
     AcceptCompletion,
     UndoCompletion,
     ClearQuery,
+    Help,
 }
 
 impl KeybindField {
@@ -231,6 +238,7 @@ impl KeybindField {
         Self::AcceptCompletion,
         Self::UndoCompletion,
         Self::ClearQuery,
+        Self::Help,
     ];
 
     pub fn label(self) -> &'static str {
@@ -247,6 +255,7 @@ impl KeybindField {
             Self::AcceptCompletion => "Accept Completion",
             Self::UndoCompletion => "Undo Completion",
             Self::ClearQuery => "Clear Query",
+            Self::Help => "Help Overlay",
         }
     }
 
@@ -264,6 +273,7 @@ impl KeybindField {
             Self::AcceptCompletion => &kb.accept_completion,
             Self::UndoCompletion => &kb.undo_completion,
             Self::ClearQuery => &kb.clear_query,
+            Self::Help => &kb.help,
         }
     }
 
@@ -281,6 +291,7 @@ impl KeybindField {
             Self::AcceptCompletion => &mut kb.accept_completion,
             Self::UndoCompletion => &mut kb.undo_completion,
             Self::ClearQuery => &mut kb.clear_query,
+            Self::Help => &mut kb.help,
         }
     }
 
@@ -291,12 +302,54 @@ impl KeybindField {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliderField {
+    Translucency,
+    Blur,
+}
+
+impl SliderField {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Translucency => "Translucency",
+            Self::Blur => "Blur",
+        }
+    }
+
+    pub fn min_label(self) -> &'static str {
+        match self {
+            Self::Translucency => "0% · Opaque",
+            Self::Blur => "0% · Off",
+        }
+    }
+
+    pub fn max_label(self) -> &'static str {
+        match self {
+            Self::Translucency => "100% · Clear",
+            Self::Blur => "100% · Max",
+        }
+    }
+
+    pub fn get(self, a: &AppearanceConfig) -> u8 {
+        match self {
+            Self::Translucency => a.translucency.min(100),
+            Self::Blur => a.blur.min(100),
+        }
+    }
+
+    pub fn set(self, a: &mut AppearanceConfig, value: u8) {
+        let clamped = value.min(100);
+        match self {
+            Self::Translucency => a.translucency = clamped,
+            Self::Blur => a.blur = clamped,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppearanceToggle {
     OverflowLayout,
     Animations,
     Animation3d,
-    Translucent,
-    Blur,
     HighContrast,
 }
 
@@ -314,6 +367,10 @@ pub enum SettingsView {
     MainMenuEntry(usize),
     MainMenuAdd,
     MainMenuImport(PathBuf),
+    ConfirmResetColors,
+    ConfirmResetKeybinds,
+    ConfirmResetMainMenu,
+    ConfirmResetMemory,
     ConfirmResetAll,
 }
 
@@ -343,6 +400,10 @@ impl SettingsView {
                 .unwrap_or_else(|| "Main Menu Entry".into()),
             Self::MainMenuAdd => "Add to Main Menu".into(),
             Self::MainMenuImport(dir) => import_dir_title("Add Menu", dir),
+            Self::ConfirmResetColors => "Reset All Colors?".into(),
+            Self::ConfirmResetKeybinds => "Reset Keybinds?".into(),
+            Self::ConfirmResetMainMenu => "Reset Main Menu?".into(),
+            Self::ConfirmResetMemory => "Reset Memory?".into(),
             Self::ConfirmResetAll => "Reset All Settings?".into(),
         }
     }
@@ -352,6 +413,8 @@ impl SettingsView {
 pub enum SettingsAction {
     OpenView(SettingsView),
     ToggleAppearance(AppearanceToggle),
+    AdjustSlider(SliderField),
+    AdjustScale(i8),
     ResetAppearance,
     ApplyTheme(String),
     ImportThemeFile(PathBuf),
@@ -372,6 +435,7 @@ pub enum SettingsAction {
     AddMainMenuEntry(String),
     ImportMenuFile(PathBuf),
     ResetMainMenu,
+    ResetMemory,
     ResetAll,
     GoBack,
 }
@@ -409,6 +473,7 @@ fn builtin_icon(mode: Mode) -> Icon {
         Mode::Windows => Icon::Windows,
         Mode::Wifi => Icon::Wifi,
         Mode::Bluetooth => Icon::Bluetooth,
+        Mode::Clipboard => Icon::Clipboard,
         Mode::Settings => Icon::Settings,
         Mode::Home | Mode::Custom => Icon::CustomMenu,
     }
@@ -440,6 +505,25 @@ pub fn build_items(
         SettingsView::MainMenuEntry(index) => build_main_menu_entry_items(config, *index),
         SettingsView::MainMenuAdd => build_main_menu_add_items(config, store),
         SettingsView::MainMenuImport(dir) => build_main_menu_import_items(dir),
+        SettingsView::ConfirmResetColors => build_confirm_action_items(
+            "Reset Colors",
+            "Restore default color palette",
+            SettingsAction::ResetAllColors,
+            "Keep current colors",
+        ),
+        SettingsView::ConfirmResetKeybinds => build_confirm_action_items(
+            "Reset Keybinds",
+            "Restore all keybinds to defaults",
+            SettingsAction::ResetAllKeybinds,
+            "Keep current keybinds",
+        ),
+        SettingsView::ConfirmResetMainMenu => build_confirm_action_items(
+            "Reset Main Menu",
+            "Restore default main ring entries",
+            SettingsAction::ResetMainMenu,
+            "Keep current main ring",
+        ),
+        SettingsView::ConfirmResetMemory => build_confirm_reset_memory_items(),
         SettingsView::ConfirmResetAll => build_confirm_reset_items(),
     }
 }
@@ -447,7 +531,7 @@ pub fn build_items(
 pub fn idle_status(config: &AppConfig, view: &SettingsView) -> String {
     match view {
         SettingsView::Root => "Changes save to recircles.json and apply immediately".into(),
-        SettingsView::Appearance => "Click any option to toggle".into(),
+        SettingsView::Appearance => "Click any option to configure".into(),
         SettingsView::Colors => "Choose a theme or color category".into(),
         SettingsView::ColorTheme => "Click a theme to apply · Esc to go back".into(),
         SettingsView::ThemeImport(dir) => {
@@ -470,6 +554,12 @@ pub fn idle_status(config: &AppConfig, view: &SettingsView) -> String {
         SettingsView::MainMenuImport(dir) => {
             format!("{} · Select a .json or .zip menu", dir.display())
         }
+        SettingsView::ConfirmResetColors => "Restore all custom colors back to defaults?".into(),
+        SettingsView::ConfirmResetKeybinds => "Restore all custom keybinds back to defaults?".into(),
+        SettingsView::ConfirmResetMainMenu => "Restore the main ring entries back to defaults?".into(),
+        SettingsView::ConfirmResetMemory => {
+            "This will clear saved most used folders and apps history".into()
+        }
         SettingsView::ConfirmResetAll => "This will overwrite recircles.json with defaults".into(),
     }
 }
@@ -478,7 +568,7 @@ fn build_root_items() -> Vec<SettingsItem> {
     vec![
         SettingsItem {
             label: "Appearance".into(),
-            detail: "Layout, animations, translucency, blur and contrast".into(),
+            detail: "Layout, scale, animations, translucency, blur and contrast".into(),
             icon: Icon::Appearance,
             theme_icon: String::new(),
             active: false,
@@ -510,6 +600,15 @@ fn build_root_items() -> Vec<SettingsItem> {
             theme_icon: String::new(),
             active: false,
             action: SettingsAction::OpenView(SettingsView::MainMenu),
+            secondary_action: None,
+        },
+        SettingsItem {
+            label: "Reset Memory".into(),
+            detail: "Clear most used folders and apps history".into(),
+            icon: Icon::Reset,
+            theme_icon: String::new(),
+            active: false,
+            action: SettingsAction::OpenView(SettingsView::ConfirmResetMemory),
             secondary_action: None,
         },
         SettingsItem {
@@ -580,20 +679,43 @@ fn build_appearance_items(a: &AppearanceConfig) -> Vec<SettingsItem> {
             "2D pulsing loading ring",
             SettingsAction::ToggleAppearance(AppearanceToggle::Animation3d),
         ),
-        toggle_item(
-            "Translucent",
-            a.translucent,
-            "See-through ring material",
-            "Opaque solid surfaces",
-            SettingsAction::ToggleAppearance(AppearanceToggle::Translucent),
-        ),
-        toggle_item(
-            "Blur",
-            a.blur,
-            "Compositor frosted glass backdrop",
-            "No background blur",
-            SettingsAction::ToggleAppearance(AppearanceToggle::Blur),
-        ),
+        SettingsItem {
+            label: "Translucency".into(),
+            detail: if a.translucency == 0 {
+                "0% · Solid opaque surfaces · Click to adjust".into()
+            } else if a.translucency == 100 {
+                "100% · Pure clear glass · Click to adjust".into()
+            } else {
+                format!("{}% · See-through glass · Click to adjust", a.translucency)
+            },
+            icon: Icon::Material,
+            theme_icon: String::new(),
+            active: a.translucency > 0,
+            action: SettingsAction::AdjustSlider(SliderField::Translucency),
+            secondary_action: None,
+        },
+        SettingsItem {
+            label: "Blur".into(),
+            detail: if a.blur == 0 {
+                "0% · No background blur · Click to adjust".into()
+            } else {
+                format!("{}% · Frosted glass backdrop · Click to adjust", a.blur)
+            },
+            icon: Icon::Blur,
+            theme_icon: String::new(),
+            active: a.blur > 0,
+            action: SettingsAction::AdjustSlider(SliderField::Blur),
+            secondary_action: None,
+        },
+        SettingsItem {
+            label: "UI Scale".into(),
+            detail: format!("{:.0}% · Left-click +10% · Right-click -10%", a.scale * 100.0),
+            icon: Icon::Scale,
+            theme_icon: String::new(),
+            active: (a.scale - 1.0).abs() > 0.005,
+            action: SettingsAction::AdjustScale(10),
+            secondary_action: Some(SettingsAction::AdjustScale(-10)),
+        },
         toggle_item(
             "High Contrast",
             a.high_contrast,
@@ -664,7 +786,7 @@ fn build_colors_items(c: &ColorsConfig, store: &ConfigStore) -> Vec<SettingsItem
         SettingsItem {
             label: "Accents".into(),
             detail: format!(
-                "7 colors · Files {} · Apps {}",
+                "8 colors · Files {} · Apps {}",
                 c.accents.files, c.accents.apps
             ),
             icon: swatch_icon(&c.accents.files),
@@ -679,7 +801,7 @@ fn build_colors_items(c: &ColorsConfig, store: &ConfigStore) -> Vec<SettingsItem
             icon: Icon::Reset,
             theme_icon: String::new(),
             active: false,
-            action: SettingsAction::ResetAllColors,
+            action: SettingsAction::OpenView(SettingsView::ConfirmResetColors),
             secondary_action: None,
         },
     ]
@@ -773,7 +895,7 @@ fn build_keybinds_items(kb: &KeybindsConfig) -> Vec<SettingsItem> {
         icon: Icon::Reset,
         theme_icon: String::new(),
         active: false,
-        action: SettingsAction::ResetAllKeybinds,
+        action: SettingsAction::OpenView(SettingsView::ConfirmResetKeybinds),
         secondary_action: None,
     });
     items
@@ -837,14 +959,19 @@ fn build_main_menu_items(config: &AppConfig) -> Vec<SettingsItem> {
         if let Some(ic) = entry.icon.as_deref().filter(|i| !i.trim().is_empty()) {
             detail_parts.push(format!("Icon: {ic}"));
         }
+        let is_settings = config::parse_builtin(&entry.name) == Some(Mode::Settings);
         items.push(SettingsItem {
             label: entry_display_label(entry),
-            detail: detail_parts.join(" · "),
+            detail: if is_settings {
+                detail_parts.join(" · ")
+            } else {
+                format!("{} · Right-click to remove", detail_parts.join(" · "))
+            },
             icon,
             theme_icon: entry.icon.clone().unwrap_or_default(),
             active: false,
             action: SettingsAction::OpenView(SettingsView::MainMenuEntry(index)),
-            secondary_action: None,
+            secondary_action: (!is_settings).then_some(SettingsAction::RemoveMainMenuEntry(index)),
         });
     }
     items.push(SettingsItem {
@@ -862,7 +989,7 @@ fn build_main_menu_items(config: &AppConfig) -> Vec<SettingsItem> {
         icon: Icon::Reset,
         theme_icon: String::new(),
         active: false,
-        action: SettingsAction::ResetMainMenu,
+        action: SettingsAction::OpenView(SettingsView::ConfirmResetMainMenu),
         secondary_action: None,
     });
     items
@@ -972,6 +1099,7 @@ fn build_main_menu_add_items(config: &AppConfig, store: &ConfigStore) -> Vec<Set
         ("windows", Mode::Windows),
         ("wifi", Mode::Wifi),
         ("bluetooth", Mode::Bluetooth),
+        ("clipboard", Mode::Clipboard),
         ("settings", Mode::Settings),
     ];
     for (name, mode) in builtins {
@@ -1140,6 +1268,34 @@ fn build_import_items(dir: &Path, kind: ImportKind) -> Vec<SettingsItem> {
     items
 }
 
+fn build_confirm_action_items(
+    confirm_label: &str,
+    confirm_detail: &str,
+    action: SettingsAction,
+    cancel_detail: &str,
+) -> Vec<SettingsItem> {
+    vec![
+        SettingsItem {
+            label: confirm_label.into(),
+            detail: confirm_detail.into(),
+            icon: Icon::Forget,
+            theme_icon: String::new(),
+            active: false,
+            action,
+            secondary_action: None,
+        },
+        SettingsItem {
+            label: "Cancel".into(),
+            detail: cancel_detail.into(),
+            icon: Icon::Disconnect,
+            theme_icon: String::new(),
+            active: false,
+            action: SettingsAction::GoBack,
+            secondary_action: None,
+        },
+    ]
+}
+
 fn build_confirm_reset_items() -> Vec<SettingsItem> {
     vec![
         SettingsItem {
@@ -1154,6 +1310,29 @@ fn build_confirm_reset_items() -> Vec<SettingsItem> {
         SettingsItem {
             label: "Cancel".into(),
             detail: "Keep current settings".into(),
+            icon: Icon::Disconnect,
+            theme_icon: String::new(),
+            active: false,
+            action: SettingsAction::GoBack,
+            secondary_action: None,
+        },
+    ]
+}
+
+fn build_confirm_reset_memory_items() -> Vec<SettingsItem> {
+    vec![
+        SettingsItem {
+            label: "Clear Memory".into(),
+            detail: "Reset most-used apps & folders".into(),
+            icon: Icon::Forget,
+            theme_icon: String::new(),
+            active: false,
+            action: SettingsAction::ResetMemory,
+            secondary_action: None,
+        },
+        SettingsItem {
+            label: "Cancel".into(),
+            detail: "Keep saved usage memory".into(),
             icon: Icon::Disconnect,
             theme_icon: String::new(),
             active: false,
@@ -1229,10 +1408,19 @@ mod tests {
         let cfg = AppConfig::default();
 
         let root = build_items(&cfg, &store, &SettingsView::Root);
-        assert_eq!(root.len(), 5);
+        assert_eq!(root.len(), 6);
 
         let appearance = build_items(&cfg, &store, &SettingsView::Appearance);
-        assert_eq!(appearance.len(), 7);
+        assert_eq!(appearance.len(), 8);
+        let ui_scale = appearance
+            .iter()
+            .find(|i| i.label == "UI Scale")
+            .expect("UI Scale setting present");
+        assert_eq!(ui_scale.action, SettingsAction::AdjustScale(10));
+        assert_eq!(
+            ui_scale.secondary_action,
+            Some(SettingsAction::AdjustScale(-10))
+        );
 
         let colors = build_items(&cfg, &store, &SettingsView::Colors);
         assert_eq!(colors.len(), 6);
@@ -1252,7 +1440,7 @@ mod tests {
         );
         assert!(theme_items[0].active);
 
-        // 7 ring + 3 capsule + 4 text + 7 accents = 21 color fields (+1 reset per group)
+        // 7 ring + 3 capsule + 4 text + 8 accents = 22 color fields (+1 reset per group)
         assert_eq!(
             build_items(&cfg, &store, &SettingsView::ColorGroup(ColorGroup::Ring)).len(),
             8
@@ -1267,20 +1455,20 @@ mod tests {
         );
         assert_eq!(
             build_items(&cfg, &store, &SettingsView::ColorGroup(ColorGroup::Accents)).len(),
-            8
+            9
         );
 
-        // 1 number_shortcuts + 12 keybind fields + 1 reset = 14
+        // 1 number_shortcuts + 13 keybind fields + 1 reset = 15
         let keybinds = build_items(&cfg, &store, &SettingsView::Keybinds);
-        assert_eq!(keybinds.len(), 14);
+        assert_eq!(keybinds.len(), 15);
 
         // Activate has 2 defaults (Return, KP_Enter) + Press Key + Type Key + Reset = 5
         let activate = build_items(&cfg, &store, &SettingsView::Keybind(KeybindField::Activate));
         assert_eq!(activate.len(), 5);
 
-        // Main menu has 6 default entries + Add Entry + Reset = 8
+        // Main menu has 7 default entries + Add Entry + Reset = 9
         let main_menu = build_items(&cfg, &store, &SettingsView::MainMenu);
-        assert_eq!(main_menu.len(), 8);
+        assert_eq!(main_menu.len(), 9);
 
         // First entry has Move Later, Set Label, Set Icon, Remove (no Move Earlier)
         let first_entry = build_items(&cfg, &store, &SettingsView::MainMenuEntry(0));
@@ -1293,6 +1481,12 @@ mod tests {
         // Confirm reset has 2 items
         let confirm = build_items(&cfg, &store, &SettingsView::ConfirmResetAll);
         assert_eq!(confirm.len(), 2);
+
+        // Confirm reset memory has 2 items
+        let confirm_mem = build_items(&cfg, &store, &SettingsView::ConfirmResetMemory);
+        assert_eq!(confirm_mem.len(), 2);
+        assert_eq!(confirm_mem[0].label, "Clear Memory");
+        assert_eq!(confirm_mem[1].label, "Cancel");
 
         let _ = std::fs::remove_dir_all(dir);
     }

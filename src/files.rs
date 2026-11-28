@@ -89,7 +89,9 @@ pub fn entries(query: &str, history: &History) -> io::Result<Vec<FileEntry>> {
                     && (home_canon.is_none() || p.canonicalize().ok() != home_canon)
             })
             .collect();
-        items.sort_unstable_by_key(|&(path, count)| (Reverse(count), path));
+        items.sort_unstable_by_key(|&(path, count)| {
+            (Reverse(history.path_recency(path)), Reverse(count), path)
+        });
         let mut result = Vec::with_capacity(PAGE_SIZE);
         if let Some(home) = home {
             result.push(dir_entry(home, true));

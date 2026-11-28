@@ -89,6 +89,7 @@ pub enum BluetoothView {
     Root,
     Settings,
     Device { mac: String, name: String },
+    ConfirmRemove { mac: String, name: String, paired: bool },
 }
 
 impl BluetoothView {
@@ -103,6 +104,13 @@ impl BluetoothView {
                     mac.clone()
                 }
             }
+            Self::ConfirmRemove { paired, .. } => {
+                if *paired {
+                    "Forget Device?".into()
+                } else {
+                    "Remove Device?".into()
+                }
+            }
         }
     }
 }
@@ -110,6 +118,7 @@ impl BluetoothView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BluetoothAction {
     OpenView(BluetoothView),
+    GoBack,
     SetPower(bool),
     Scan,
     SetDiscoverable(bool),
@@ -155,6 +164,33 @@ pub fn build_items(state: &BluetoothState, view: &BluetoothView) -> Vec<Bluetoot
         BluetoothView::Root => build_root_items(state),
         BluetoothView::Settings => build_settings_items(state),
         BluetoothView::Device { mac, name } => build_device_items(state, mac, name),
+        BluetoothView::ConfirmRemove { mac, name, paired } => vec![
+            BluetoothItem {
+                label: if *paired {
+                    "Forget Device".into()
+                } else {
+                    "Remove Device".into()
+                },
+                detail: format!("Permanently remove {name} ({mac}) from BlueZ"),
+                icon: Icon::Forget,
+                theme_icon: String::new(),
+                active: false,
+                action: BluetoothAction::Remove {
+                    mac: mac.clone(),
+                    name: name.clone(),
+                },
+                secondary_action: None,
+            },
+            BluetoothItem {
+                label: "Cancel".into(),
+                detail: format!("Keep {name}"),
+                icon: Icon::Disconnect,
+                theme_icon: String::new(),
+                active: false,
+                action: BluetoothAction::GoBack,
+                secondary_action: None,
+            },
+        ],
     }
 }
 
@@ -162,9 +198,9 @@ pub fn idle_status(state: &BluetoothState, view: &BluetoothView) -> String {
     match view {
         BluetoothView::Root => {
             if !state.adapter.available {
-                "No Bluetooth adapter found".into()
+                "No Bluetooth adapter found · Press Esc to go back".into()
             } else if !state.adapter.powered {
-                "Bluetooth is turned off".into()
+                "Bluetooth is off · Select Turn Bluetooth On".into()
             } else {
                 let connected = state.connected_count();
                 if connected > 0 {
@@ -178,21 +214,28 @@ pub fn idle_status(state: &BluetoothState, view: &BluetoothView) -> String {
         }
         BluetoothView::Settings => {
             if !state.adapter.available {
-                "No Bluetooth adapter found".into()
+                "No Bluetooth adapter found · Press Esc to go back".into()
             } else if state.adapter.powered {
                 if state.adapter.alias.is_empty() {
-                    "Bluetooth is on".into()
+                    "Bluetooth is on · Manage power and visibility".into()
                 } else {
                     format!("Adapter: {}", state.adapter.alias)
                 }
             } else {
-                "Bluetooth is off".into()
+                "Bluetooth is off · Select Bluetooth: Off to enable".into()
             }
         }
         BluetoothView::Device { mac, .. } => state
             .find_device(mac)
             .map(BluetoothDevice::detail)
             .unwrap_or_else(|| mac.clone()),
+        BluetoothView::ConfirmRemove { name, paired, .. } => {
+            if *paired {
+                format!("Unpair and forget {name}?")
+            } else {
+                format!("Remove {name} from known devices?")
+            }
+        }
     }
 }
 
@@ -515,10 +558,11 @@ fn build_device_items(state: &BluetoothState, mac: &str, fallback_name: &str) ->
         icon: Icon::Forget,
         theme_icon: String::new(),
         active: false,
-        action: BluetoothAction::Remove {
+        action: BluetoothAction::OpenView(BluetoothView::ConfirmRemove {
             mac: mac.to_owned(),
             name,
-        },
+            paired,
+        }),
         secondary_action: None,
     });
 

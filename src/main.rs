@@ -1,6 +1,7 @@
 mod apps;
 mod bluetooth;
 mod blur;
+mod clipboard;
 mod config;
 mod files;
 mod history;
@@ -33,7 +34,7 @@ Usage:
 Choose a sector, then type to search. Esc goes back or closes the launcher.
 
 Options:
-  --run <name>        Open a built-in (files, apps, windows, wifi, bluetooth, settings) or custom menu directly
+  --run <name>        Open a built-in (files, apps, windows, wifi, bluetooth, clipboard, settings) or custom menu directly
   --main-menu [icon]  With add: also add the menu to the main ring using <icon>
                       With remove: remove only from the main ring, keeping the known menu
   --force, -f         With config: overwrite an existing recircles.json
