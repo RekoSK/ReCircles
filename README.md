@@ -21,7 +21,7 @@ Cargo installs to `~/.cargo/bin` by default. You can also run the project direct
 
 ## Documentation
 
-See the [ReCircles docs](https://docs.rekosk.dev/recircles) for themes, custom menus, and configuration. For the Windows version, visit [ReCircles for Windows](https://github.com/RekoSK/ReCircles-windows).
+See the [Linux setup guide](https://docs.rekosk.dev/recircles/getting-started/linux) to get started and the [ReCircles docs](https://docs.rekosk.dev/recircles) for themes, custom menus, and configuration. For the Windows version, visit [ReCircles for Windows](https://github.com/RekoSK/ReCircles-windows).
 
 ## License
 
