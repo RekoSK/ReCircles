@@ -1,0 +1,214 @@
+{
+  "title": "Circle View Demo",
+  "items": [
+    {
+      "label": "Dashboard",
+      "icon": "utilities-system-monitor",
+      "left_click": { "submenu": "dashboard" }
+    },
+    {
+      "label": "Markdown",
+      "icon": "text-x-generic",
+      "left_click": { "submenu": "markdown_guide" }
+    },
+    {
+      "label": "Grid → Circle",
+      "icon": "view-grid-symbolic",
+      "left_click": { "submenu": "grid_demo" }
+    },
+    {
+      "label": "Quick Card",
+      "icon": "dialog-information",
+      "left_click": {
+        "circle": {
+          "title": "Inline Circle",
+          "size": 360,
+          "spacing": 10,
+          "text": "Opened **inline** straight from a menu item.\n\nPress `Esc` to morph back to the ring."
+        }
+      }
+    }
+  ],
+  "submenus": {
+    "dashboard": {
+      "title": "System Overview",
+      "layout": "circle",
+      "size": 470,
+      "padding": 18,
+      "spacing": 9,
+      "align": "center",
+      "blocks": [
+        {
+          "type": "text",
+          "content": "**Arch Linux** · *Hyprland*",
+          "size": 14.5
+        },
+        {
+          "type": "row",
+          "gap": 7,
+          "wrap": true,
+          "items": [
+            { "type": "badge", "label": "Wayland", "accent": "wifi" },
+            { "type": "badge", "label": "Cairo", "accent": "bluetooth" },
+            { "type": "badge", "label": "Circle View", "accent": "apps" }
+          ]
+        },
+        {
+          "type": "row",
+          "gap": 18,
+          "items": [
+            {
+              "type": "progress",
+              "style": "ring",
+              "label": "CPU",
+              "value": 34,
+              "max": 100,
+              "accent": "apps"
+            },
+            {
+              "type": "progress",
+              "style": "ring",
+              "label": "RAM",
+              "value": 68,
+              "max": 100,
+              "accent": "bluetooth"
+            }
+          ]
+        },
+        {
+          "type": "progress",
+          "style": "bar",
+          "label": "Battery",
+          "value": 0.82,
+          "accent": "wifi"
+        },
+        {
+          "type": "row",
+          "gap": 8,
+          "items": [
+            {
+              "type": "stat",
+              "label": "Uptime",
+              "value": "6h 14m",
+              "layout": "stacked",
+              "accent": "custom"
+            },
+            {
+              "type": "stat",
+              "label": "Temp",
+              "value": "46°C",
+              "layout": "stacked",
+              "accent": "wifi"
+            }
+          ]
+        },
+        { "type": "divider" },
+        {
+          "type": "row",
+          "gap": 8,
+          "items": [
+            {
+              "type": "button",
+              "label": "Markdown",
+              "style": "primary",
+              "action": { "submenu": "markdown_guide" }
+            },
+            {
+              "type": "button",
+              "label": "Cards",
+              "style": "default",
+              "action": { "submenu": "cards_demo" }
+            },
+            {
+              "type": "button",
+              "label": "Prompt",
+              "style": "subtle",
+              "action": {
+                "input": "Type something to echo",
+                "placeholder": "Hello from Circle View…",
+                "command": "notify-send 'ReCircles' {}"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "markdown_guide": {
+      "title": "Markdown & Scroll",
+      "layout": "circle",
+      "size": 420,
+      "align": "left",
+      "spacing": 9,
+      "text": "## Scrollable Content\n\nUse the **scroll wheel**, **Up/Down**, or drag the *curved arc scrollbar* on the right edge.\n\n> Native Cairo & Pango glass — zero webview overhead.\n\n- [x] **Ring → Circle** iris morph\n- [x] **Grid → Circle** corner morph\n- [x] Inline `code`, ~~strike~~, and [links](https://recircles.rekosk.dev)\n- [ ] Customize with your own `on_open` script\n\n1. Press `Tab` to focus buttons\n2. Press `1–9` for direct shortcuts\n3. Press `Esc` to morph back\n\n| Action | Key |\n| :--- | ---: |\n| Scroll | `Up / Down` |\n| Page | `PgUp / PgDn` |\n| Focus | `Tab` |\n| Back | `Esc` |\n\n```json\n{\n  \"layout\": \"circle\",\n  \"size\": 420\n}\n```",
+      "blocks": [
+        { "type": "divider" },
+        {
+          "type": "row",
+          "gap": 8,
+          "align": "center",
+          "items": [
+            {
+              "type": "button",
+              "label": "Dashboard",
+              "style": "primary",
+              "action": { "submenu": "dashboard" }
+            },
+            {
+              "type": "button",
+              "label": "Cards",
+              "action": { "submenu": "cards_demo" }
+            }
+          ]
+        }
+      ]
+    },
+    "cards_demo": {
+      "title": "Cards & Pango",
+      "layout": "circle",
+      "size": 400,
+      "spacing": 10,
+      "blocks": [
+        {
+          "type": "text",
+          "markup": "pango",
+          "content": "<span size=\"large\" weight=\"bold\">Custom </span><span foreground=\"#5cd6b3\" weight=\"bold\">Pango</span> <span style=\"italic\">Markup</span>",
+          "align": "center"
+        },
+        {
+          "type": "column",
+          "background": "surface",
+          "padding": [10, 12],
+          "radius": 12,
+          "gap": 6,
+          "items": [
+            { "type": "stat", "label": "Host", "value": "archlinux", "accent": "primary" },
+            { "type": "stat", "label": "Compositor", "value": "Hyprland", "accent": "wifi" },
+            { "type": "stat", "label": "Renderer", "value": "Cairo + Pango", "accent": "apps" }
+          ]
+        },
+        {
+          "type": "button",
+          "label": "Notify Test",
+          "style": "primary",
+          "full_width": true,
+          "action": "notify-send 'ReCircles' 'Button clicked from Circle View!'"
+        }
+      ]
+    },
+    "grid_demo": {
+      "title": "Grid to Circle",
+      "items": [
+        { "label": "Dashboard", "icon": "utilities-system-monitor", "left_click": { "submenu": "dashboard" } },
+        { "label": "Markdown", "icon": "text-x-generic", "left_click": { "submenu": "markdown_guide" } },
+        { "label": "Cards", "icon": "preferences-desktop-theme", "left_click": { "submenu": "cards_demo" } },
+        { "label": "Small (sm)", "icon": "zoom-out", "left_click": { "circle": { "title": "Small Circle", "size": "sm", "text": "**320 px** preset circle." } } },
+        { "label": "Medium (md)", "icon": "zoom-original", "left_click": { "circle": { "title": "Medium Circle", "size": "md", "text": "**380 px** preset circle." } } },
+        { "label": "Large (lg)", "icon": "zoom-in", "left_click": { "circle": { "title": "Large Circle", "size": "lg", "text": "**460 px** preset circle." } } },
+        { "label": "Ring Size", "icon": "media-record", "left_click": { "circle": { "title": "Ring Diameter", "size": "ring", "text": "Matches the **344 px** ring diameter." } } },
+        { "label": "Warning", "icon": "dialog-warning", "left_click": { "circle": { "title": "Danger Style", "size": 340, "blocks": ["Test a danger-styled button:", { "type": "button", "label": "Close Demo", "style": "danger", "action": "true" }] } } },
+        { "label": "Input Box", "icon": "insert-text", "left_click": { "input": "Grid -> Input test", "command": "notify-send 'Input' {}" } },
+        { "label": "List View", "icon": "view-list-symbolic", "left_click": { "options": ["One", "Two", "Three"], "command": "notify-send 'Picked' {}" } }
+      ]
+    }
+  }
+}

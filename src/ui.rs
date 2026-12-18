@@ -1,20 +1,29 @@
 use crate::{
     apps,
     bluetooth::{self, BluetoothAction, BluetoothState, BluetoothView, PairPrompt},
-    blur::{Backdrop, Blur},
     clipboard::{self, ClipboardEntry, ClipboardItem},
     config::{self, AppConfig, CompiledKeybinds, ConfigStore, StartTarget},
+    drives::{self, DriveEntry, DriveKind, MountError},
+    file_op_host::{self, ActiveFileOp, PollResult},
+    file_op_protocol::{OpAction, OpNotifier, OpSpec},
+    file_ops::{self, ConflictPolicy, DeleteKind, TransferKind},
     files,
     history::History,
-    menu::{self, Menu, Mode, Target},
+    island_morph::{IslandMorphChannel, IslandMorphConfig, MorphRect, MorphTarget},
+    menu::{
+        self, FilePromptAction, FilePromptItem, Menu, Mode, NotificationPromptAction,
+        NotificationPromptItem, Target,
+    },
     motion::Motion,
-    ring::{self, Geometry, Palette},
+    notifications,
+    ring::{self, FileMark, Geometry, Palette},
     settings::{
         self, AppearanceToggle, ColorField, KeybindField, SettingsAction, SettingsView, SliderField,
     },
     wifi::{self, WifiAction, WifiState, WifiView},
     windows,
 };
+use reko_lib::wayland_blur::Blur;
 use gtk::{
     cairo,
     gdk::{self, keys::constants as key},
@@ -24,13 +33,16 @@ use gtk::{
 use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     fs::{self, DirBuilder, OpenOptions},
     io::{self, Write},
-    os::unix::{
-        fs::{DirBuilderExt, OpenOptionsExt},
-        net::{UnixListener, UnixStream},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{DirBuilderExt, OpenOptionsExt},
+            net::{UnixListener, UnixStream},
+        },
     },
     path::{Path, PathBuf},
     rc::Rc,
@@ -38,9 +50,32 @@ use std::{
     time::Duration,
 };
 
+fn build_drive_chips(
+    drives: &[DriveEntry],
+    hovered: Option<usize>,
+    pressed: Option<(usize, u32)>,
+) -> Vec<ring::DriveChip<'_>> {
+    drives
+        .iter()
+        .enumerate()
+        .map(|(i, d)| ring::DriveChip {
+            label: d.label.as_str(),
+            icon: match d.kind {
+                DriveKind::Usb => ring::Icon::UsbDrive,
+                DriveKind::HardDrive => ring::Icon::HardDrive,
+            },
+            mounted: d.is_mounted(),
+            hovered: hovered == Some(i),
+            pressed: pressed.is_some_and(|(idx, _)| idx == i),
+        })
+        .collect()
+}
+
 struct InstanceGuard {
     socket_path: PathBuf,
     replaced: Rc<Cell<bool>>,
+    source_active: Rc<Cell<bool>>,
+    source_id: Option<glib::SourceId>,
     _listener: UnixListener,
 }
 
@@ -78,30 +113,37 @@ impl InstanceGuard {
         }
 
         let listener = UnixListener::bind(&socket_path)?;
-        let thread_listener = listener.try_clone()?;
-        let (tx, rx) = mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            if thread_listener.incoming().flatten().next().is_some() {
-                let _ = tx.send(());
-            }
-        });
+        listener.set_nonblocking(true)?;
+        let accept_listener = listener.try_clone()?;
 
         let replaced = Rc::new(Cell::new(false));
         let replaced_flag = replaced.clone();
-        glib::timeout_add_local(Duration::from_millis(15), move || match rx.try_recv() {
-            Ok(()) => {
-                replaced_flag.set(true);
-                on_replaced();
-                glib::ControlFlow::Break
-            }
-            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
-        });
+        let source_active = Rc::new(Cell::new(true));
+        let active_flag = source_active.clone();
+        let source_id = glib::unix_fd_add_local(
+            listener.as_raw_fd(),
+            glib::IOCondition::IN,
+            move |_, _| match accept_listener.accept() {
+                Ok(_) => {
+                    replaced_flag.set(true);
+                    active_flag.set(false);
+                    on_replaced();
+                    glib::ControlFlow::Break
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => glib::ControlFlow::Continue,
+                Err(_) => {
+                    active_flag.set(false);
+                    glib::ControlFlow::Break
+                }
+            },
+        );
 
         drop(lock);
         Ok(Self {
             socket_path,
             replaced,
+            source_active,
+            source_id: Some(source_id),
             _listener: listener,
         })
     }
@@ -117,6 +159,11 @@ impl InstanceGuard {
 
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
+        if let Some(id) = self.source_id.take()
+            && self.source_active.get()
+        {
+            id.remove();
+        }
         if !self.replaced.get() {
             let _ = fs::remove_file(&self.socket_path);
         }
@@ -151,19 +198,98 @@ fn quit_now() {
     }
 }
 
+fn icon_paths_cache_path() -> Option<PathBuf> {
+    if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("recircles").join("icon-paths-v1.json"));
+    }
+    let home = env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join(".cache")
+            .join("recircles")
+            .join("icon-paths-v1.json"),
+    )
+}
+
+fn load_icon_path_cache() -> HashMap<String, String> {
+    let Some(path) = icon_paths_cache_path() else {
+        return HashMap::new();
+    };
+    let Ok(bytes) = fs::read(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_icon_path_cache(mut map: HashMap<String, String>) {
+    let Some(path) = icon_paths_cache_path() else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    if map.len() > 512 {
+        let extra = map.len() - 512;
+        let keys: Vec<String> = map.keys().take(extra).cloned().collect();
+        for k in keys {
+            map.remove(&k);
+        }
+    }
+    let Ok(bytes) = serde_json::to_vec(&map) else {
+        return;
+    };
+    let tmp = parent.join(format!("icon-paths-v1.json.tmp.{}", std::process::id()));
+    if fs::write(&tmp, &bytes).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
 pub fn run(
     store: ConfigStore,
     config: AppConfig,
     start: Option<StartTarget>,
+    morph: Option<IslandMorphConfig>,
+    pick_files: bool,
 ) -> Result<(), String> {
     let palette = config.colors.to_palette()?;
     let keybinds = config.keybinds.compile()?;
+    let want_pointer = morph.is_none();
+    let want_janodi =
+        start.is_none() || matches!(start, Some(StartTarget::Builtin(Mode::Notifications)));
+    let want_apps = matches!(start, Some(StartTarget::Builtin(Mode::Apps)));
+    let preload = std::thread::spawn(move || {
+        std::thread::scope(|scope| {
+            let history = scope.spawn(|| {
+                History::load().map_err(|e| format!("Could not read usage history: {e}"))
+            });
+            let pointer_pos =
+                want_pointer.then(|| scope.spawn(crate::pointer::hyprland_position));
+            let janodi_running =
+                want_janodi.then(|| scope.spawn(notifications::is_janodi_running));
+            let apps = want_apps.then(|| scope.spawn(apps::try_read_cached));
+            let icon_paths = scope.spawn(load_icon_path_cache);
+            (
+                history
+                    .join()
+                    .unwrap_or_else(|_| Err("Startup history worker panicked".into())),
+                pointer_pos.and_then(|h| h.join().ok().flatten()),
+                janodi_running.is_some_and(|h| h.join().unwrap_or(false)),
+                apps.and_then(|h| h.join().ok().flatten()),
+                icon_paths.join().unwrap_or_default(),
+            )
+        })
+    });
+
     gdk::set_allowed_backends("wayland");
     glib::set_application_name("ReCircles");
     gtk::init().map_err(|_| {
         "Could not connect to a Wayland display. Run recircles from your Wayland session."
             .to_string()
     })?;
+    Blur::prewarm();
     // ReCircles renders its own custom caret and keeps the GTK Entry invisible
     // (opacity 0). Disable GTK's cursor-blink timer so it never wakes the frame
     // clock or invalidates (0, 0) every 600 ms.
@@ -174,16 +300,67 @@ pub fn run(
         return Err("This compositor does not advertise the Wayland layer-shell protocol.".into());
     }
     let display = gdk::Display::default().ok_or("No Wayland display")?;
-    let history = History::load().map_err(|e| format!("Could not read usage history: {e}"))?;
     let monitors: Vec<_> = (0..display.n_monitors())
         .filter_map(|i| display.monitor(i))
         .collect();
     if monitors.is_empty() {
         return Err("No connected outputs".into());
     }
-    let _instance_guard = InstanceGuard::acquire(quit_now);
+    let instance_guard = Rc::new(RefCell::new(InstanceGuard::acquire(quit_now)));
+    let (history_res, pointer_pos, janodi_running, preloaded_apps, icon_path_cache) = preload
+        .join()
+        .map_err(|_| "Startup preload worker panicked".to_string())?;
+    let history = history_res?;
 
-    if let Some((x, y)) = crate::pointer::hyprland_position() {
+    if let Some(morph_cfg) = morph
+        && let Some(channel) = IslandMorphChannel::connect(&morph_cfg.socket_path)
+    {
+        let monitor = monitors
+            .iter()
+            .find(|m| {
+                let rect = m.geometry();
+                let lx = morph_cfg.from_global.cx - f64::from(rect.x());
+                let ly = morph_cfg.from_global.cy - f64::from(rect.y());
+                (0.0..f64::from(rect.width())).contains(&lx)
+                    && (0.0..f64::from(rect.height())).contains(&ly)
+            })
+            .unwrap_or(&monitors[0]);
+        let rect = monitor.geometry();
+        let from_local = morph_cfg.from_global.to_local(rect.x(), rect.y());
+        let return_pill_local = morph_cfg.return_pill_global.to_local(rect.x(), rect.y());
+        let session = IslandMorphSession {
+            from_local,
+            return_pill_local: Cell::new(return_pill_local),
+            animate_override: morph_cfg.animate,
+            channel: RefCell::new(channel),
+            hide_scheduled: Cell::new(false),
+            closing_started: Cell::new(false),
+            pending_close_pill: Cell::new(None),
+            handoff_clear_exit: Cell::new(false),
+            exit_scheduled: Cell::new(false),
+        };
+        let picker = Picker::new(
+            monitor,
+            history,
+            store,
+            config,
+            palette,
+            keybinds,
+            start,
+            pick_files,
+            janodi_running,
+            preloaded_apps,
+            icon_path_cache,
+            instance_guard.clone(),
+            Some(session),
+        );
+        picker.place((from_local.cx, from_local.cy));
+        picker.current_window().show_all();
+        gtk::main();
+        return Ok(());
+    }
+
+    if let Some((x, y)) = pointer_pos {
         for monitor in &monitors {
             let rect = monitor.geometry();
             let local = (x - f64::from(rect.x()), y - f64::from(rect.y()));
@@ -191,10 +368,22 @@ pub fn run(
                 && (0.0..f64::from(rect.height())).contains(&local.1)
             {
                 let picker = Picker::new(
-                    monitor, history, store, config, palette, keybinds, start,
+                    monitor,
+                    history,
+                    store,
+                    config,
+                    palette,
+                    keybinds,
+                    start,
+                    pick_files,
+                    janodi_running,
+                    preloaded_apps,
+                    icon_path_cache,
+                    instance_guard.clone(),
+                    None,
                 );
                 picker.place(local);
-                picker.window.show_all();
+                picker.current_window().show_all();
                 gtk::main();
                 return Ok(());
             }
@@ -212,6 +401,12 @@ pub fn run(
                 palette,
                 keybinds.clone(),
                 start.clone(),
+                pick_files,
+                janodi_running,
+                preloaded_apps.clone(),
+                icon_path_cache.clone(),
+                instance_guard.clone(),
+                None,
             )
         })
         .collect();
@@ -226,7 +421,7 @@ pub fn run(
                 active.set(Some(i));
                 for (n, peer) in peers.iter().enumerate() {
                     if n != i {
-                        peer.window.hide();
+                        peer.current_window().hide();
                     }
                 }
                 peers[i].place(event.position());
@@ -236,7 +431,7 @@ pub fn run(
     }
     for (i, picker) in surfaces.iter().enumerate() {
         if active.get().is_none_or(|chosen| chosen == i) {
-            picker.window.show_all();
+            picker.current_window().show_all();
         }
     }
     // Keyboard-only seats have no pointer-enter event.
@@ -245,7 +440,7 @@ pub fn run(
         if active.get().is_none() {
             active.set(Some(0));
             for p in &fallback[1..] {
-                p.window.hide();
+                p.current_window().hide();
             }
             let p = &fallback[0];
             p.place((
@@ -296,6 +491,7 @@ enum CustomLevel {
     Root,
     Submenu(String),
     InlineList(config::SubmenuConfig),
+    InlineCircle(config::SubmenuConfig),
 }
 
 struct ActiveCustomMenu {
@@ -322,7 +518,9 @@ impl ActiveCustomMenu {
                 .submenus
                 .get(key)
                 .map_or(key.as_str(), |sub| sub.display_title(key)),
-            Some(CustomLevel::InlineList(sub)) => sub.display_title(&self.name),
+            Some(CustomLevel::InlineList(sub)) | Some(CustomLevel::InlineCircle(sub)) => {
+                sub.display_title(&self.name)
+            }
         }
     }
 
@@ -334,7 +532,41 @@ impl ActiveCustomMenu {
                 .submenus
                 .get(key)
                 .map_or(config::MenuLayout::Ring, |sub| sub.layout),
-            Some(CustomLevel::InlineList(sub)) => sub.layout,
+            Some(CustomLevel::InlineList(sub)) | Some(CustomLevel::InlineCircle(sub)) => {
+                sub.layout
+            }
+        }
+    }
+
+    fn current_level_key(&self) -> String {
+        let depth = self.stack.len();
+        match self.stack.last() {
+            None | Some(CustomLevel::Root) => format!("{}:root", self.name),
+            Some(CustomLevel::Submenu(key)) => format!("{}:sub:{depth}:{key}", self.name),
+            Some(CustomLevel::InlineList(sub)) => {
+                format!("{}:list:{depth}:{}", self.name, sub.display_title(&self.name))
+            }
+            Some(CustomLevel::InlineCircle(sub)) => {
+                format!(
+                    "{}:circle:{depth}:{}",
+                    self.name,
+                    sub.display_title(&self.name)
+                )
+            }
+        }
+    }
+
+    fn current_circle_config(&self) -> Option<crate::circle::CircleConfig> {
+        if self.current_layout() != config::MenuLayout::Circle {
+            return None;
+        }
+        match self.stack.last() {
+            None | Some(CustomLevel::Root) => Some(self.config.circle.clone()),
+            Some(CustomLevel::Submenu(key)) => {
+                self.config.submenus.get(key).map(|sub| sub.circle.clone())
+            }
+            Some(CustomLevel::InlineCircle(sub)) => Some(sub.circle.clone()),
+            Some(CustomLevel::InlineList(_)) => None,
         }
     }
 
@@ -346,7 +578,9 @@ impl ActiveCustomMenu {
                 .submenus
                 .get(key)
                 .and_then(|sub| sub.prompt.as_deref()),
-            Some(CustomLevel::InlineList(sub)) => sub.prompt.as_deref(),
+            Some(CustomLevel::InlineList(sub)) | Some(CustomLevel::InlineCircle(sub)) => {
+                sub.prompt.as_deref()
+            }
         }
         .filter(|s| !s.trim().is_empty())
     }
@@ -360,6 +594,7 @@ impl ActiveCustomMenu {
                 .get(key)
                 .map_or_else(Vec::new, config::SubmenuConfig::resolved_items),
             Some(CustomLevel::InlineList(sub)) => sub.resolved_items(),
+            Some(CustomLevel::InlineCircle(_)) => Vec::new(),
         }
     }
 
@@ -393,7 +628,7 @@ impl ActiveCustomMenu {
                     sub.loading_animation,
                 ))
             }
-            Some(CustomLevel::InlineList(_)) => None,
+            Some(CustomLevel::InlineList(_)) | Some(CustomLevel::InlineCircle(_)) => None,
         }
     }
 
@@ -405,7 +640,9 @@ impl ActiveCustomMenu {
                 .submenus
                 .get(key)
                 .and_then(|sub| sub.on_open.as_deref()),
-            Some(CustomLevel::InlineList(sub)) => sub.on_open.as_deref(),
+            Some(CustomLevel::InlineList(sub)) | Some(CustomLevel::InlineCircle(sub)) => {
+                sub.on_open.as_deref()
+            }
         }
     }
 
@@ -418,7 +655,7 @@ impl ActiveCustomMenu {
                 .get(key)
                 .and_then(|sub| sub.loading_animation)
                 .unwrap_or(self.config.loading_animation),
-            Some(CustomLevel::InlineList(sub)) => sub
+            Some(CustomLevel::InlineList(sub)) | Some(CustomLevel::InlineCircle(sub)) => sub
                 .loading_animation
                 .unwrap_or(self.config.loading_animation),
         }
@@ -444,6 +681,10 @@ impl ActiveCustomMenu {
 
     fn push_inline_list(&mut self, sub: config::SubmenuConfig) {
         self.stack.push(CustomLevel::InlineList(sub));
+    }
+
+    fn push_inline_circle(&mut self, sub: config::SubmenuConfig) {
+        self.stack.push(CustomLevel::InlineCircle(sub));
     }
 
     fn pop_submenu(&mut self) -> bool {
@@ -480,6 +721,17 @@ enum InputCallback {
     SettingsKeybind(KeybindField),
     SettingsMainMenuLabel(usize),
     SettingsMainMenuIcon(usize),
+    RenameFile {
+        path: PathBuf,
+    },
+    CreateFileEntry {
+        dir: PathBuf,
+    },
+    RenameApp {
+        id: String,
+        original_name: String,
+        mode: config::AppRenameMode,
+    },
 }
 
 struct ActiveInputPrompt {
@@ -497,6 +749,83 @@ struct ActiveInputPrompt {
     callback: InputCallback,
 }
 
+impl ActiveInputPrompt {
+    fn clear_sensitive(&mut self) {
+        if self.password {
+            wipe_string(&mut self.text);
+            self.reveal_password = false;
+        }
+    }
+
+    fn finish_and_clear_sensitive(mut self) -> (String, InputCallback, bool) {
+        let was_password = self.password;
+        self.clear_sensitive();
+        (self.saved_query, self.callback, was_password)
+    }
+
+    fn transition_to_hidden_password(&mut self, ssid: String) {
+        self.title = format!("{ssid} Password");
+        self.text.clear();
+        self.error = None;
+        self.password = true;
+        self.reveal_password = false;
+        self.allow_empty = true;
+        self.selected_button = None;
+        self.pressed_button = None;
+        self.callback = InputCallback::WifiHiddenPassword { ssid };
+    }
+
+    fn to_input_state(
+        &self,
+        cursor: usize,
+        selection: Option<(usize, usize)>,
+        shortcuts: bool,
+        accent: ring::Rgb,
+    ) -> ring::explorer::InputState {
+        let char_count = self.text.chars().count();
+        ring::explorer::InputState {
+            title: self.title.clone(),
+            placeholder: self.placeholder.clone(),
+            text: self.text.clone(),
+            error: self.error.clone(),
+            password: self.password,
+            reveal_password: self.reveal_password,
+            cursor: cursor.min(char_count),
+            selection: selection.map(|(s, e)| (s.min(char_count), e.min(char_count))),
+            selected_button: self.selected_button,
+            pressed_button: self.pressed_button,
+            shortcuts,
+            accent,
+            color: self.color,
+        }
+    }
+}
+
+fn sanitize_input_snapshot(mut state: ring::explorer::InputState) -> ring::explorer::InputState {
+    if state.password {
+        let char_count = state.text.chars().count();
+        wipe_string(&mut state.text);
+        state.text = "•".repeat(char_count);
+        state.reveal_password = false;
+        state.cursor = state.cursor.min(char_count);
+        state.selection = state
+            .selection
+            .map(|(s, e)| (s.min(char_count), e.min(char_count)));
+    }
+    state
+}
+
+fn wipe_string(s: &mut String) {
+    // SAFETY: writing zero bytes preserves valid UTF-8 and we immediately clear the string.
+    unsafe {
+        for byte in s.as_bytes_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
 enum CustomRefreshTarget {
     /// Enter a custom menu after its `on_open` command finishes (keeps the previous screen visible).
     Enter,
@@ -512,8 +841,525 @@ enum ColorDrag {
     Hue,
 }
 
+#[derive(Default)]
+struct FileSelection {
+    op: Option<FileMark>,
+    paths: Vec<PathBuf>,
+    set: HashSet<PathBuf>,
+}
+
+impl FileSelection {
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    fn clear(&mut self) -> bool {
+        let had = !self.paths.is_empty();
+        self.op = None;
+        self.paths.clear();
+        self.set.clear();
+        had
+    }
+
+    fn mark_for(&self, path: &Path) -> Option<FileMark> {
+        let op = self.op?;
+        self.set.contains(path).then_some(op)
+    }
+
+    fn is_animated(&self) -> bool {
+        !self.paths.is_empty() && self.op.is_some_and(FileMark::is_animated)
+    }
+
+    fn badge(&self) -> Option<(FileMark, String)> {
+        let op = self.op?;
+        let n = self.paths.len();
+        if n == 0 {
+            return None;
+        }
+        let label = match op {
+            FileMark::Copy => format!("Copy {n}"),
+            FileMark::Cut => format!("Move {n}"),
+            FileMark::Delete => format!("Delete {n}"),
+            FileMark::Selected => format!("Selected {n}"),
+            FileMark::Favorite => return None,
+        };
+        Some((op, label))
+    }
+
+    fn idle_hint(&self) -> Option<String> {
+        let op = self.op?;
+        let n = self.paths.len();
+        if n == 0 {
+            return None;
+        }
+        let unit = if n == 1 { "item" } else { "items" };
+        let text = match op {
+            FileMark::Copy => format!("Ready to copy {n} {unit} · Paste or unselect"),
+            FileMark::Cut => format!("Ready to move {n} {unit} · Paste or unselect"),
+            FileMark::Delete => format!("{n} {unit} marked for delete · Press Delete"),
+            FileMark::Selected => format!("{n} {unit} selected · Copy, move, or delete"),
+            FileMark::Favorite => return None,
+        };
+        Some(text)
+    }
+
+    fn stage_item(&mut self, op: FileMark, path: PathBuf) -> usize {
+        if self.op == Some(FileMark::Selected) && !self.paths.is_empty() {
+            self.op = Some(op);
+            if self.set.insert(path.clone()) {
+                self.paths.push(path);
+            }
+            return self.paths.len();
+        }
+        if self.op == Some(op) {
+            if self.set.insert(path.clone()) {
+                self.paths.push(path);
+            }
+            return self.paths.len();
+        }
+        if self.set.contains(&path) {
+            self.op = Some(op);
+            return self.paths.len();
+        }
+        self.paths.clear();
+        self.set.clear();
+        self.op = Some(op);
+        self.set.insert(path.clone());
+        self.paths.push(path);
+        1
+    }
+
+    fn convert_selected(&mut self, op: FileMark) -> Option<usize> {
+        if self.op == Some(FileMark::Selected) && !self.paths.is_empty() {
+            self.op = Some(op);
+            Some(self.paths.len())
+        } else {
+            None
+        }
+    }
+
+    fn toggle_item(&mut self, path: PathBuf) -> usize {
+        if self.set.remove(&path) {
+            self.paths.retain(|selected| selected != &path);
+            if self.paths.is_empty() {
+                self.op = None;
+            }
+            self.paths.len()
+        } else {
+            self.stage_item(self.op.unwrap_or(FileMark::Selected), path)
+        }
+    }
+
+    fn select_all(&mut self, entries: Vec<PathBuf>) -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+        let keep_op = matches!(
+            self.op,
+            Some(FileMark::Copy | FileMark::Cut | FileMark::Delete)
+        ) && !self.paths.is_empty();
+        if !keep_op {
+            self.paths.clear();
+            self.set.clear();
+            self.op = Some(FileMark::Selected);
+        }
+        for path in entries {
+            if self.set.insert(path.clone()) {
+                self.paths.push(path);
+            }
+        }
+        self.paths.len()
+    }
+
+    fn replace_path(&mut self, old: &Path, new: PathBuf) {
+        if self.set.remove(old) {
+            self.set.insert(new.clone());
+            for path in &mut self.paths {
+                if path == old {
+                    *path = new.clone();
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct NotificationSelection {
+    ids: Vec<u32>,
+    set: HashSet<u32>,
+}
+
+impl NotificationSelection {
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    fn clear(&mut self) -> bool {
+        let had = !self.ids.is_empty();
+        self.ids.clear();
+        self.set.clear();
+        had
+    }
+
+    fn mark_for(&self, id: u32) -> Option<FileMark> {
+        self.set.contains(&id).then_some(FileMark::Delete)
+    }
+
+    fn toggle(&mut self, id: u32) -> (bool, usize) {
+        if self.set.remove(&id) {
+            self.ids.retain(|&existing| existing != id);
+            (false, self.ids.len())
+        } else {
+            self.set.insert(id);
+            self.ids.push(id);
+            (true, self.ids.len())
+        }
+    }
+
+    fn select_all(&mut self, ids: Vec<u32>) -> usize {
+        for id in ids {
+            if self.set.insert(id) {
+                self.ids.push(id);
+            }
+        }
+        self.ids.len()
+    }
+
+    fn retain_existing(&mut self, items: &[notifications::NotificationItem]) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let existing: HashSet<u32> = items.iter().map(|i| i.id).collect();
+        self.ids.retain(|id| existing.contains(id));
+        self.set.retain(|id| existing.contains(id));
+    }
+
+    fn remove_ids(&mut self, removed: &[u32]) {
+        if removed.is_empty() || self.ids.is_empty() {
+            return;
+        }
+        for id in removed {
+            self.set.remove(id);
+        }
+        self.ids.retain(|id| self.set.contains(id));
+    }
+
+    fn badge(&self) -> Option<(FileMark, String)> {
+        let n = self.ids.len();
+        if n == 0 {
+            None
+        } else {
+            Some((FileMark::Delete, format!("Delete {n}")))
+        }
+    }
+
+    fn idle_hint(&self) -> Option<String> {
+        let n = self.ids.len();
+        if n == 0 {
+            return None;
+        }
+        let unit = if n == 1 {
+            "notification"
+        } else {
+            "notifications"
+        };
+        Some(format!("{n} {unit} marked for delete · Press Delete"))
+    }
+}
+
+struct ActiveNotificationPrompt {
+    ids: Vec<u32>,
+    saved_query: String,
+}
+
+enum ClipboardEdit {
+    Delete(Vec<String>),
+}
+
+struct ActiveClipboardPrompt {
+    edit: ClipboardEdit,
+    saved_query: String,
+}
+
+impl ActiveClipboardPrompt {
+    fn content(&self) -> (&'static str, String, Vec<Target>) {
+        let (title, message, confirm) = match &self.edit {
+            ClipboardEdit::Delete(ids) => {
+                let count = ids.len();
+                (
+                    "Are you sure?",
+                    format!("Delete {count} clipboard entries?"),
+                    ClipboardEntry::ConfirmDelete {
+                        label: format!("Delete {count} entries"),
+                    },
+                )
+            }
+        };
+        let choices = vec![
+            Target::Clipboard(ClipboardEntry::CancelDelete),
+            Target::Clipboard(confirm),
+        ];
+        (title, message, choices)
+    }
+}
+
+fn clipboard_target_id(target: &Target) -> Option<&str> {
+    match target {
+        Target::Clipboard(ClipboardEntry::Item(item)) => Some(&item.id),
+        _ => None,
+    }
+}
+
+impl ActiveNotificationPrompt {
+    fn title(&self) -> String {
+        "Are you sure?".into()
+    }
+
+    fn idle_message(&self) -> String {
+        let n = self.ids.len();
+        let unit = if n == 1 {
+            "notification"
+        } else {
+            "notifications"
+        };
+        format!("Delete {n} {unit}?")
+    }
+
+    fn items(&self) -> Vec<Target> {
+        let n = self.ids.len();
+        let unit = if n == 1 {
+            "notification"
+        } else {
+            "notifications"
+        };
+        vec![
+            Target::NotificationPrompt(NotificationPromptItem {
+                label: "Cancel".into(),
+                detail: "Keep selected notifications".into(),
+                icon: ring::Icon::ToggleOff,
+                action: NotificationPromptAction::CancelDelete,
+            }),
+            Target::NotificationPrompt(NotificationPromptItem {
+                label: format!("Delete {n} {unit}"),
+                detail: format!("Permanently remove {n} {unit} from JANODI"),
+                icon: ring::Icon::Forget,
+                action: NotificationPromptAction::ConfirmDelete,
+            }),
+        ]
+    }
+}
+
+enum ActiveFilePrompt {
+    ConfirmDelete {
+        paths: Vec<PathBuf>,
+        saved_query: String,
+    },
+    PasteConflict {
+        kind: TransferKind,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        conflicts: Vec<String>,
+        has_dir_conflict: bool,
+        saved_query: String,
+    },
+    CreateEntryKind {
+        dir: PathBuf,
+        name: String,
+        saved_query: String,
+    },
+}
+
+impl ActiveFilePrompt {
+    fn saved_query(&self) -> &str {
+        match self {
+            Self::ConfirmDelete { saved_query, .. }
+            | Self::PasteConflict { saved_query, .. }
+            | Self::CreateEntryKind { saved_query, .. } => saved_query,
+        }
+    }
+
+    fn title(&self) -> String {
+        match self {
+            Self::ConfirmDelete { paths, .. } => {
+                if paths.len() == 1 {
+                    let name = paths[0]
+                        .file_name()
+                        .unwrap_or(paths[0].as_os_str())
+                        .to_string_lossy();
+                    format!("Delete \"{name}\"?")
+                } else {
+                    format!("Delete {} items?", paths.len())
+                }
+            }
+            Self::PasteConflict { conflicts, .. } => {
+                if conflicts.len() == 1 {
+                    format!("\"{}\" already exists", conflicts[0])
+                } else {
+                    format!("{} items already exist", conflicts.len())
+                }
+            }
+            Self::CreateEntryKind { name, .. } => format!("Create \"{name}\" as…"),
+        }
+    }
+
+    fn idle_message(&self) -> String {
+        match self {
+            Self::ConfirmDelete { .. } => "Choose how to remove the selected files".into(),
+            Self::PasteConflict { .. } => "Choose how to resolve existing items".into(),
+            Self::CreateEntryKind { .. } => "Choose whether to create a file or a folder".into(),
+        }
+    }
+
+    fn items(&self) -> Vec<Target> {
+        match self {
+            Self::ConfirmDelete { .. } => vec![
+                Target::FilePrompt(FilePromptItem {
+                    label: "Cancel".into(),
+                    detail: "Keep selected files".into(),
+                    icon: ring::Icon::ToggleOff,
+                    action: FilePromptAction::CancelDelete,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Move to Trash".into(),
+                    detail: "Move to system trash (recoverable)".into(),
+                    icon: ring::Icon::Files,
+                    action: FilePromptAction::TrashDelete,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Delete Permanently".into(),
+                    detail: "Remove permanently from disk".into(),
+                    icon: ring::Icon::Forget,
+                    action: FilePromptAction::PermanentDelete,
+                }),
+            ],
+            Self::PasteConflict {
+                has_dir_conflict, ..
+            } => vec![
+                Target::FilePrompt(FilePromptItem {
+                    label: "Cancel".into(),
+                    detail: "Stop paste operation".into(),
+                    icon: ring::Icon::ToggleOff,
+                    action: FilePromptAction::CancelPaste,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Rename (keep both)".into(),
+                    detail: "Keep both (append copy suffix)".into(),
+                    icon: ring::Icon::ToggleOn,
+                    action: FilePromptAction::RenamePaste,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: if *has_dir_conflict {
+                        "Merge / Overwrite".into()
+                    } else {
+                        "Overwrite".into()
+                    },
+                    detail: if *has_dir_conflict {
+                        "Merge folders and replace existing files".into()
+                    } else {
+                        "Replace existing files".into()
+                    },
+                    icon: ring::Icon::Forget,
+                    action: FilePromptAction::MergeOverwritePaste,
+                }),
+            ],
+            Self::CreateEntryKind { name, .. } => vec![
+                Target::FilePrompt(FilePromptItem {
+                    label: "Create File".into(),
+                    detail: format!("Create empty file \"{name}\""),
+                    icon: ring::Icon::File,
+                    action: FilePromptAction::CreateFile,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Create Folder".into(),
+                    detail: format!("Create folder \"{name}\""),
+                    icon: ring::Icon::Folder,
+                    action: FilePromptAction::CreateFolder,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Cancel".into(),
+                    detail: "Do not create anything".into(),
+                    icon: ring::Icon::ToggleOff,
+                    action: FilePromptAction::CancelCreate,
+                }),
+            ],
+        }
+    }
+}
+
+const DND_TARGET_URI_LIST: u32 = 0;
+const DND_TARGET_GNOME_COPIED: u32 = 1;
+const DND_TARGET_TEXT: u32 = 2;
+
+struct PendingFileDrag {
+    start: (f64, f64),
+    paths: Vec<PathBuf>,
+    label: String,
+    icon: ring::Icon,
+    press_event: gdk::Event,
+}
+
+struct ActiveFileDrag {
+    paths: Vec<PathBuf>,
+    label: String,
+    delivered: bool,
+    failed: bool,
+    hid_overlay: bool,
+}
+
+fn drag_paths_for_file(selection: &FileSelection, clicked: &Path) -> Vec<PathBuf> {
+    if !selection.is_empty() && selection.set.contains(clicked) {
+        selection.paths.clone()
+    } else {
+        vec![clicked.to_path_buf()]
+    }
+}
+
+fn paths_to_file_uris(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| gio::File::for_path(p).uri().to_string())
+        .collect()
+}
+
+fn gnome_copied_files_payload(uris: &[String], is_move: bool) -> String {
+    let mut out = String::from(if is_move { "cut" } else { "copy" });
+    for uri in uris {
+        out.push('\n');
+        out.push_str(uri);
+    }
+    out
+}
+
+fn plain_text_paths_payload(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| p.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+struct IslandMorphSession {
+    from_local: MorphRect,
+    return_pill_local: Cell<MorphRect>,
+    animate_override: bool,
+    channel: RefCell<IslandMorphChannel>,
+    hide_scheduled: Cell<bool>,
+    closing_started: Cell<bool>,
+    pending_close_pill: Cell<Option<MorphRect>>,
+    handoff_clear_exit: Cell<bool>,
+    exit_scheduled: Cell<bool>,
+}
+
 struct Picker {
-    window: gtk::Window,
+    pick_files: bool,
+    window: RefCell<gtk::Window>,
+    overlay: gtk::Overlay,
+    monitor: gdk::Monitor,
+    blur: Rc<RefCell<Option<Option<Blur>>>>,
+    last_blur_rects: RefCell<Option<Vec<cairo::RectangleInt>>>,
+    instance_guard: Rc<RefCell<Option<InstanceGuard>>>,
+    island_morph: Option<IslandMorphSession>,
+    windowed: Cell<bool>,
     area: gtk::DrawingArea,
     input: gtk::Entry,
     composing: Cell<bool>,
@@ -536,6 +1382,10 @@ struct Picker {
     slider: RefCell<Option<ring::explorer::SliderState>>,
     slider_original_value: Cell<Option<u8>>,
     last_slider_state: RefCell<Option<ring::explorer::SliderState>>,
+    circle_view: RefCell<Option<ring::circle::CircleViewState>>,
+    circle_level_key: RefCell<Option<String>>,
+    last_circle_state: RefCell<Option<ring::circle::CircleViewState>>,
+    circle_images: RefCell<HashMap<String, Option<gtk::gdk_pixbuf::Pixbuf>>>,
     show_help: Cell<bool>,
     menu: RefCell<Menu>,
     history: RefCell<History>,
@@ -545,24 +1395,58 @@ struct Picker {
     wifi_stack: RefCell<Vec<WifiView>>,
     bt_state: RefCell<Option<BluetoothState>>,
     bt_stack: RefCell<Vec<BluetoothView>>,
+    janodi_running: Cell<bool>,
+    janodi_watcher: RefCell<Option<notifications::JanodiWatcher>>,
+    notification_items: RefCell<Option<Vec<notifications::NotificationItem>>>,
+    notification_selection: RefCell<NotificationSelection>,
+    notification_prompt: RefCell<Option<ActiveNotificationPrompt>>,
+    open_notification: RefCell<Option<notifications::NotificationItem>>,
+    notification_icons: RefCell<HashMap<String, Option<gtk::gdk_pixbuf::Pixbuf>>>,
+    notif_reload_scheduled: Cell<bool>,
+    pending_notif_notice: RefCell<Option<String>>,
     clipboard_items: RefCell<Option<Vec<ClipboardItem>>>,
-    clipboard_confirm_clear: Cell<bool>,
+    clipboard_selection: RefCell<HashSet<String>>,
+    clipboard_loading: Cell<bool>,
+    clipboard_prompt: RefCell<Option<ActiveClipboardPrompt>>,
     clipboard_thumbs: RefCell<HashMap<String, Option<gtk::gdk_pixbuf::Pixbuf>>>,
     settings_stack: RefCell<Vec<SettingsView>>,
     key_capture: Cell<Option<KeybindField>>,
-    network_scanning: Cell<bool>,
+    network_loading: Cell<bool>,
     busy_message: RefCell<Option<String>>,
+    foreground_task_active: Cell<bool>,
+    foreground_loading: Cell<Option<&'static str>>,
+    close_after_foreground_task: Cell<bool>,
     op_gen: Cell<u64>,
     icons: RefCell<HashMap<String, Option<gtk::gdk_pixbuf::Pixbuf>>>,
+    icon_theme_name: String,
+    icon_path_cache: RefCell<HashMap<String, String>>,
+    pending_icons: RefCell<Vec<(String, i32)>>,
+    icon_loader_scheduled: Cell<bool>,
     provider_error: RefCell<Option<String>>,
     file_worker: Cell<bool>,
+    drives: RefCell<Vec<DriveEntry>>,
+    drives_gen: Cell<u64>,
+    hovered_drive: Cell<Option<usize>>,
+    pressed_drive: Cell<Option<(usize, u32)>>,
+    volume_monitor: RefCell<Option<gio::VolumeMonitor>>,
+    file_selection: RefCell<FileSelection>,
+    file_prompt: RefCell<Option<ActiveFilePrompt>>,
+    file_op: RefCell<Option<ActiveFileOp>>,
+    file_op_poll_gen: Cell<u64>,
+    progress_view: Cell<bool>,
+    bubble_rect: Cell<Option<(f64, f64, f64, f64)>>,
+    suppress_release_button: Cell<Option<u32>>,
+    pending_file_notice: RefCell<Option<String>>,
+    pending_file_drag: RefCell<Option<PendingFileDrag>>,
+    active_file_drag: RefCell<Option<ActiveFileDrag>>,
+    drag_overlay_hidden: Cell<bool>,
     motion: RefCell<Motion>,
     loading_accent: Cell<Option<ring::Rgb>>,
     scroll: RefCell<ScrollPager>,
     thumb_grab: Cell<Option<f64>>,
     color_drag: Cell<Option<ColorDrag>>,
-    backdrop: RefCell<Option<Backdrop>>,
     ticking: Cell<bool>,
+    tick_gen: Cell<u64>,
     painted_bounds: Cell<Option<cairo::RectangleInt>>,
     hover_position: Cell<Option<(f64, f64)>>,
     animate: Cell<bool>,
@@ -570,7 +1454,6 @@ struct Picker {
     high_contrast: Cell<bool>,
     solid: Cell<bool>,
     translucency: Cell<u8>,
-    blur_pct: Cell<u8>,
     blur_enabled: Cell<bool>,
     ui_scale: Cell<f64>,
 }
@@ -581,7 +1464,6 @@ struct AppearanceFlags {
     high_contrast: bool,
     solid: bool,
     translucency: u8,
-    blur_pct: u8,
     blur_enabled: bool,
     ui_scale: f64,
 }
@@ -602,8 +1484,7 @@ fn compute_appearance_flags(appearance: &config::AppearanceConfig) -> Appearance
         || high_contrast
         || std::env::var_os("RECIRCLES_REDUCED_TRANSPARENCY").is_some();
     let translucency = if solid { 0 } else { appearance.translucency.min(100) };
-    let blur_pct = if solid { 0 } else { appearance.blur.min(100) };
-    let blur_enabled = blur_pct > 0 && !solid;
+    let blur_enabled = appearance.blur && !solid;
     let ui_scale = if appearance.scale.is_finite() {
         appearance.scale.clamp(0.6, 2.0)
     } else {
@@ -615,7 +1496,6 @@ fn compute_appearance_flags(appearance: &config::AppearanceConfig) -> Appearance
         high_contrast,
         solid,
         translucency,
-        blur_pct,
         blur_enabled,
         ui_scale,
     }
@@ -624,12 +1504,31 @@ fn compute_appearance_flags(appearance: &config::AppearanceConfig) -> Appearance
 #[derive(Default)]
 struct WifiTaskOptions {
     rescan_after: bool,
-    spin: bool,
     pop_view_on_success: bool,
     pop_to_root_on_success: bool,
 }
 
+struct SavedConfig {
+    config: AppConfig,
+    palette: Palette,
+    keybinds: CompiledKeybinds,
+}
+
+impl SavedConfig {
+    fn write(store: &ConfigStore, config: AppConfig) -> Result<Self, String> {
+        let palette = config.colors.to_palette()?;
+        let keybinds = config.keybinds.compile()?;
+        store.save_config(&config)?;
+        Ok(Self {
+            config,
+            palette,
+            keybinds,
+        })
+    }
+}
+
 impl Picker {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         monitor: &gdk::Monitor,
         history: History,
@@ -638,7 +1537,14 @@ impl Picker {
         palette: Palette,
         keybinds: CompiledKeybinds,
         start: Option<StartTarget>,
+        pick_files: bool,
+        janodi_running: bool,
+        preloaded_apps: Option<Vec<apps::App>>,
+        icon_path_cache: HashMap<String, String>,
+        instance_guard: Rc<RefCell<Option<InstanceGuard>>>,
+        island_morph: Option<IslandMorphSession>,
     ) -> Rc<Self> {
+        glib::set_prgname(Some("recircles"));
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         window.set_title("ReCircles");
         window.set_app_paintable(true);
@@ -686,15 +1592,24 @@ impl Picker {
         overlay.set_overlay_pass_through(&input, true);
         window.add(&overlay);
 
+        let icon_theme_name = gtk::Settings::default()
+            .and_then(|s| s.gtk_icon_theme_name())
+            .map(|g| g.to_string())
+            .unwrap_or_default();
         ring::set_font_family(&config.appearance.font);
         let flags = compute_appearance_flags(&config.appearance);
-        // Capture the clean desktop backdrop BEFORE mapping the overlay window.
-        let captured_backdrop = Backdrop::capture_monitor(monitor);
-        let home_targets = store.home_targets(&config);
+        let home_targets = store.home_targets(&config, janodi_running);
         let menu = Menu::home_with(home_targets, config.appearance.overflow_layout);
         let standalone = start.is_some();
         let picker = Rc::new(Self {
-            window,
+            window: RefCell::new(window),
+            overlay,
+            monitor: monitor.clone(),
+            blur: Rc::new(RefCell::new(None)),
+            last_blur_rects: RefCell::new(None),
+            instance_guard,
+            island_morph,
+            windowed: Cell::new(false),
             area,
             input,
             composing: Cell::new(false),
@@ -717,33 +1632,72 @@ impl Picker {
             slider: RefCell::new(None),
             slider_original_value: Cell::new(None),
             last_slider_state: RefCell::new(None),
+            circle_view: RefCell::new(None),
+            circle_level_key: RefCell::new(None),
+            last_circle_state: RefCell::new(None),
+            circle_images: RefCell::new(HashMap::new()),
             show_help: Cell::new(false),
             menu: RefCell::new(menu),
             history: RefCell::new(history),
-            apps: RefCell::new(None),
+            apps: RefCell::new(preloaded_apps),
             windows: RefCell::new(None),
             wifi_state: RefCell::new(None),
             wifi_stack: RefCell::new(Vec::new()),
             bt_state: RefCell::new(None),
             bt_stack: RefCell::new(Vec::new()),
+            janodi_running: Cell::new(janodi_running),
+            janodi_watcher: RefCell::new(None),
+            notification_items: RefCell::new(None),
+            notification_selection: RefCell::new(NotificationSelection::default()),
+            notification_prompt: RefCell::new(None),
+            open_notification: RefCell::new(None),
+            notification_icons: RefCell::new(HashMap::new()),
+            notif_reload_scheduled: Cell::new(false),
+            pending_notif_notice: RefCell::new(None),
             clipboard_items: RefCell::new(None),
-            clipboard_confirm_clear: Cell::new(false),
+            clipboard_selection: RefCell::new(HashSet::new()),
+            clipboard_loading: Cell::new(false),
+            clipboard_prompt: RefCell::new(None),
             clipboard_thumbs: RefCell::new(HashMap::new()),
             settings_stack: RefCell::new(Vec::new()),
             key_capture: Cell::new(None),
-            network_scanning: Cell::new(false),
+            network_loading: Cell::new(false),
             busy_message: RefCell::new(None),
+            foreground_task_active: Cell::new(false),
+            foreground_loading: Cell::new(None),
+            close_after_foreground_task: Cell::new(false),
             op_gen: Cell::new(0),
             icons: RefCell::new(HashMap::new()),
+            icon_theme_name,
+            icon_path_cache: RefCell::new(icon_path_cache),
+            pending_icons: RefCell::new(Vec::new()),
+            icon_loader_scheduled: Cell::new(false),
             provider_error: RefCell::new(None),
             file_worker: Cell::new(false),
+            drives: RefCell::new(Vec::new()),
+            drives_gen: Cell::new(0),
+            hovered_drive: Cell::new(None),
+            pressed_drive: Cell::new(None),
+            volume_monitor: RefCell::new(None),
+            pick_files,
+            file_selection: RefCell::new(FileSelection::default()),
+            file_prompt: RefCell::new(None),
+            file_op: RefCell::new(None),
+            file_op_poll_gen: Cell::new(0),
+            progress_view: Cell::new(false),
+            bubble_rect: Cell::new(None),
+            suppress_release_button: Cell::new(None),
+            pending_file_notice: RefCell::new(None),
+            pending_file_drag: RefCell::new(None),
+            active_file_drag: RefCell::new(None),
+            drag_overlay_hidden: Cell::new(false),
             motion: RefCell::new(Motion::default()),
             loading_accent: Cell::new(None),
             scroll: RefCell::new(ScrollPager::default()),
             thumb_grab: Cell::new(None),
             color_drag: Cell::new(None),
-            backdrop: RefCell::new(captured_backdrop),
             ticking: Cell::new(false),
+            tick_gen: Cell::new(0),
             painted_bounds: Cell::new(None),
             hover_position: Cell::new(None),
             animate: Cell::new(flags.animate),
@@ -751,7 +1705,6 @@ impl Picker {
             high_contrast: Cell::new(flags.high_contrast),
             solid: Cell::new(flags.solid),
             translucency: Cell::new(flags.translucency),
-            blur_pct: Cell::new(flags.blur_pct),
             blur_enabled: Cell::new(flags.blur_enabled),
             ui_scale: Cell::new(flags.ui_scale),
         });
@@ -759,69 +1712,865 @@ impl Picker {
         picker
     }
 
+    fn current_window(&self) -> gtk::Window {
+        self.window.borrow().clone()
+    }
+
+    fn active_ui_scale(&self) -> f64 {
+        if self.windowed.get() {
+            1.0
+        } else {
+            self.ui_scale.get()
+        }
+    }
+
+    fn sync_menu_windowed(&self, menu: &mut Menu) {
+        if self.windowed.get() {
+            menu.set_windowed(true);
+            let w = self.area.allocated_width();
+            let h = self.area.allocated_height();
+            let size = if w > 1 && h > 1 {
+                (f64::from(w), f64::from(h))
+            } else {
+                (
+                    ring::explorer::WINDOW_DEFAULT_W,
+                    ring::explorer::WINDOW_DEFAULT_H,
+                )
+            };
+            let (cols, rows) = ring::explorer::windowed_grid_dimensions_with_bubble(
+                size,
+                1.0,
+                self.shows_launcher_bubble(),
+            );
+            menu.set_grid_dimensions(cols, rows);
+        }
+    }
+
+    fn sync_windowed_grid_dimensions(&self) {
+        if !self.windowed.get() {
+            return;
+        }
+        let mut menu = self.menu.borrow_mut();
+        self.sync_menu_windowed(&mut menu);
+    }
+
+    fn progress_view_active(&self) -> bool {
+        self.progress_view.get() && self.file_op.borrow().is_some()
+    }
+
+    fn shows_launcher_bubble(&self) -> bool {
+        !self.progress_view_active()
+            && self
+                .file_op
+                .borrow()
+                .as_ref()
+                .is_some_and(ActiveFileOp::shows_bubble)
+    }
+
+    fn shows_launcher_progress(&self) -> bool {
+        self.progress_view_active() || self.shows_launcher_bubble()
+    }
+
+    fn hit_bubble(&self, (x, y): (f64, f64)) -> bool {
+        if !self.shows_launcher_bubble() {
+            return false;
+        }
+        let Some((bx, by, bw, bh)) = self.bubble_rect.get() else {
+            return false;
+        };
+        x >= bx && x <= bx + bw && y >= by && y <= by + bh
+    }
+
+    fn open_progress_view(self: &Rc<Self>) {
+        if self.file_op.borrow().is_none() || self.progress_view.get() {
+            return;
+        }
+        self.progress_view.set(true);
+        self.bubble_rect.set(None);
+        self.hover_position.set(None);
+        self.hovered_drive.set(None);
+        self.pressed_drive.set(None);
+        self.thumb_grab.set(None);
+        self.color_drag.set(None);
+        self.pending_file_drag.replace(None);
+        {
+            let mut menu = self.menu.borrow_mut();
+            menu.selected = None;
+            menu.pressed = None;
+        }
+        self.painted_bounds.set(None);
+        self.sync_windowed_grid_dimensions();
+        self.refresh();
+    }
+
+    fn close_progress_view(self: &Rc<Self>) {
+        if !self.progress_view.replace(false) {
+            return;
+        }
+        self.hover_position.set(None);
+        self.painted_bounds.set(None);
+        self.sync_windowed_grid_dimensions();
+        self.refresh();
+    }
+
+    fn cancel_file_op(self: &Rc<Self>) {
+        let cancelled = {
+            let mut guard = self.file_op.borrow_mut();
+            if let Some(op) = guard.as_mut() {
+                op.request_cancel();
+                true
+            } else {
+                false
+            }
+        };
+        if cancelled {
+            self.queue_dirty();
+        }
+    }
+
+    fn attach_existing_file_op(self: &Rc<Self>) {
+        if self.file_op.borrow().is_some() {
+            return;
+        }
+        if let Some(op) = file_op_host::attach_active_operation() {
+            let shows_bubble = op.shows_bubble();
+            self.file_op.replace(Some(op));
+            self.spawn_file_op_poll_timer();
+            if shows_bubble {
+                self.sync_windowed_grid_dimensions();
+            }
+        }
+    }
+
+    fn update_window_title(&self) {
+        if !self.windowed.get() {
+            return;
+        }
+        let title = self.menu.borrow().title().to_owned();
+        let win_title = if title.is_empty() {
+            "ReCircles".to_owned()
+        } else {
+            format!("ReCircles — {title}")
+        };
+        let win = self.current_window();
+        if win.title().as_deref() != Some(win_title.as_str()) {
+            win.set_title(&win_title);
+        }
+    }
+
+    fn begin_window_move(&self, event: &gdk::EventButton) {
+        if !self.windowed.get() {
+            return;
+        }
+        let (rx, ry) = event.root();
+        self.current_window().begin_move_drag(
+            event.button() as i32,
+            rx as i32,
+            ry as i32,
+            event.time(),
+        );
+    }
+
+    fn connect_window_signals(self: &Rc<Self>, win: &gtk::Window) {
+        let p = self.clone();
+        win.connect_unmap(move |w| {
+            if *p.window.borrow() == *w {
+                p.drop_blur();
+                p.painted_bounds.set(None);
+            }
+        });
+        let p = self.clone();
+        // GTK3 on Wayland emits `map` (not X11's `map-event`) once `wl_surface` exists.
+        win.connect_map(move |w| {
+            if *p.window.borrow() == *w {
+                if p.blur_enabled.get() {
+                    let mut binding = p.blur.borrow_mut();
+                    if binding.is_none()
+                        && let Some(effect) = Blur::attach_nonblocking(w)
+                    {
+                        *binding = Some(Some(effect));
+                    }
+                }
+            }
+        });
+        let p = self.clone();
+        win.connect_key_press_event(move |_, event| p.key(event));
+        let p = self.clone();
+        win.connect_focus_in_event(move |w, _| {
+            if *p.window.borrow() == *w && p.windowed.get() {
+                p.input.grab_focus();
+            }
+            glib::Propagation::Proceed
+        });
+        let p = self.clone();
+        win.connect_delete_event(move |w, _| {
+            if *p.window.borrow() == *w {
+                p.request_close();
+            }
+            glib::Propagation::Stop
+        });
+    }
+
+    fn is_closing_to_island(&self) -> bool {
+        self.island_morph
+            .as_ref()
+            .is_some_and(|m| m.closing_started.get())
+    }
+
+    fn has_active_island_morph_session(&self) -> bool {
+        !self.windowed.get() && self.island_morph.is_some()
+    }
+
+    fn viewport_size(&self) -> (f64, f64) {
+        let w = self.area.allocated_width();
+        let h = self.area.allocated_height();
+        if w > 1 && h > 1 {
+            (f64::from(w), f64::from(h))
+        } else {
+            let mon = self.monitor.geometry();
+            (
+                f64::from(mon.width().max(320)),
+                f64::from(mon.height().max(320)),
+            )
+        }
+    }
+
+    fn current_morph_target(&self) -> Option<MorphTarget> {
+        let size = self.viewport_size();
+        if let Some(bounds) = self.box_bounds_for_size(size) {
+            Some(bounds.morph_target())
+        } else {
+            let (x, y) = if self.windowed.get() {
+                (size.0 * 0.5, size.1 * 0.5)
+            } else {
+                self.anchor.get()?
+            };
+            let g = Geometry::new_scaled(size.0, size.1, x, y, self.active_ui_scale());
+            Some(ring::current_ring_target(&g, &self.motion.borrow()))
+        }
+    }
+
+    fn release_overlay_input_grab(&self) {
+        let win = self.current_window();
+        win.set_keyboard_mode(KeyboardMode::None);
+        let empty = cairo::Region::create();
+        win.input_shape_combine_region(Some(&empty));
+        if let Some(gdk_win) = win.window() {
+            gdk_win.input_shape_combine_region(&empty, 0, 0);
+        }
+    }
+
+    fn restore_overlay_input_grab(&self) {
+        let win = self.current_window();
+        win.input_shape_combine_region(None);
+        if let Some(gdk_win) = win.window() {
+            let full = cairo::Region::create_rectangle(&cairo::RectangleInt::new(
+                0,
+                0,
+                win.allocated_width().max(1),
+                win.allocated_height().max(1),
+            ));
+            gdk_win.input_shape_combine_region(&full, 0, 0);
+        }
+        win.set_keyboard_mode(KeyboardMode::Exclusive);
+        self.input.grab_focus();
+    }
+
+    fn drop_blur(&self) {
+        self.blur.borrow_mut().take();
+        self.last_blur_rects.borrow_mut().take();
+    }
+
+    fn clear_blur_effect(&self) {
+        if let Some(Some(effect)) = self.blur.borrow_mut().as_mut() {
+            effect.clear();
+        }
+        self.last_blur_rects.borrow_mut().take();
+    }
+
+    fn clear_active_password_prompt(&self) {
+        let mut cleared_password = false;
+        if let Some(prev) = self.input_prompt.borrow_mut().as_mut()
+            && prev.password
+        {
+            prev.clear_sensitive();
+            cleared_password = true;
+        }
+        if cleared_password {
+            self.clear_sensitive_entry();
+            self.sync_input_snapshot();
+        }
+    }
+
+    fn hide_and_quit_now(&self) {
+        self.clear_active_password_prompt();
+        self.clear_blur_effect();
+        self.current_window().hide();
+        if let Some(display) = gdk::Display::default() {
+            display.sync();
+        }
+        if gtk::main_level() > 0 {
+            gtk::main_quit();
+        }
+    }
+
+    fn finish_island_morph_close(self: &Rc<Self>) {
+        if let Some(morph) = self.island_morph.as_ref() {
+            morph.channel.borrow_mut().notify_reveal_and_wait();
+            if self.current_window().is_mapped()
+                && !self.drag_overlay_hidden.get()
+                && !morph.handoff_clear_exit.replace(true)
+            {
+                // Commit one 100%-transparent frame with an empty Wayland blur region before
+                // unmapping so Hyprland never composites or layer-animates an unblurred dark
+                // buffer after `ext_background_effect_surface_v1` is torn down on unmap.
+                self.painted_bounds.set(None);
+                self.area.queue_draw();
+                let picker = self.clone();
+                glib::timeout_add_local_once(Duration::from_millis(60), move || {
+                    if let Some(morph) = picker.island_morph.as_ref()
+                        && !morph.exit_scheduled.replace(true)
+                    {
+                        picker.hide_and_quit_now();
+                    }
+                });
+                return;
+            }
+        }
+        self.hide_and_quit_now();
+    }
+
+    fn request_close(self: &Rc<Self>) {
+        if self.foreground_task_active.get() {
+            self.close_after_foreground_task.set(true);
+            return;
+        }
+        if self.windowed.get() || self.island_morph.is_none() {
+            self.clear_active_password_prompt();
+            gtk::main_quit();
+            return;
+        }
+        let Some(morph) = self.island_morph.as_ref() else {
+            self.clear_active_password_prompt();
+            gtk::main_quit();
+            return;
+        };
+        if morph.closing_started.replace(true) {
+            return;
+        }
+
+        // Release focus & pointer immediately so the desktop responds at 0ms while morphing back.
+        self.release_overlay_input_grab();
+        self.hover_position.set(None);
+        self.thumb_grab.set(None);
+        self.color_drag.set(None);
+        self.pending_file_drag.replace(None);
+        self.show_help.set(false);
+        self.menu.borrow_mut().pressed = None;
+
+        // Clean up any open Bluetooth PIN waiter, sensitive password input, or live unsaved slider value without jumping layout.
+        if let Some(prev) = self.input_prompt.borrow_mut().as_mut()
+            && let InputCallback::BluetoothPin { reply } = &prev.callback
+        {
+            let _ = reply.send(None);
+        }
+        self.clear_active_password_prompt();
+        if let Some(orig) = self.slider_original_value.take()
+            && let Some(field) = self.slider.borrow().as_ref().map(|s| s.field)
+        {
+            self.apply_slider_live(field, orig);
+        }
+
+        let mon_rect = self.monitor.geometry();
+        let pill_local = morph
+            .channel
+            .borrow_mut()
+            .request_closing()
+            .map(|g| g.to_local(mon_rect.x(), mon_rect.y()))
+            .unwrap_or_else(|| morph.return_pill_local.get());
+        morph.return_pill_local.set(pill_local);
+
+        let animate = self.animate.get()
+            && morph.animate_override
+            && !self.drag_overlay_hidden.get();
+        if !animate {
+            self.finish_island_morph_close();
+            return;
+        }
+
+        if self.motion.borrow().loading_pose().is_some() {
+            morph.pending_close_pill.set(Some(pill_local));
+            self.motion.borrow_mut().begin_fast_flatten_for_close(true);
+            self.redraw(true);
+            return;
+        }
+
+        let live_target = self.current_morph_target().unwrap_or(MorphTarget {
+            rect: morph.from_local,
+            hole: 0.0,
+            prefer_ring_opacity: false,
+        });
+        self.motion
+            .borrow_mut()
+            .start_island_morph_close(live_target, pill_local, true);
+        self.redraw(true);
+    }
+
+    fn enter_windowed_mode(self: &Rc<Self>) {
+        if self.windowed.get() || self.is_closing_to_island() {
+            return;
+        }
+        self.motion.borrow_mut().finish_island_morph_open();
+        // Release the single-instance lock so future radial launcher invocations
+        // do not close this independent floating window.
+        self.instance_guard.borrow_mut().take();
+        self.pending_file_drag.replace(None);
+        self.thumb_grab.set(None);
+        self.color_drag.set(None);
+        self.hover_position.set(None);
+        self.menu.borrow_mut().pressed = None;
+
+        // Floating window view always uses 100% UI scale regardless of overlay scale setting.
+        let win_w = ring::explorer::WINDOW_DEFAULT_W.round() as i32;
+        let win_h = ring::explorer::WINDOW_DEFAULT_H.round() as i32;
+        let min_w = ring::explorer::WINDOW_MIN_W.round() as i32;
+        let min_h = ring::explorer::WINDOW_MIN_H.round() as i32;
+
+        let mon_rect = self.monitor.geometry();
+        let (ax, ay) = self.anchor.get().unwrap_or((
+            f64::from(mon_rect.width()) * 0.5,
+            f64::from(mon_rect.height()) * 0.5,
+        ));
+        let max_lx = f64::from(mon_rect.width() - win_w - 8).max(8.0);
+        let max_ly = f64::from(mon_rect.height() - win_h - 8).max(8.0);
+        let local_x = (ax - f64::from(win_w) * 0.5).clamp(8.0, max_lx);
+        let local_y = (ay - f64::from(win_h) * 0.5).clamp(8.0, max_ly);
+        let target_x = mon_rect.x() + local_x.round() as i32;
+        let target_y = mon_rect.y() + local_y.round() as i32;
+
+        // Invalidate any frame-clock tick callback attached to the old window.
+        self.tick_gen.set(self.tick_gen.get().wrapping_add(1));
+        self.ticking.set(false);
+        // Release Wayland blur cleanly before destroying the old wl_surface.
+        self.drop_blur();
+
+        self.windowed.set(true);
+        if (self.ui_scale.get() - 1.0).abs() > 1e-4 {
+            self.icons.borrow_mut().clear();
+            self.pending_icons.borrow_mut().clear();
+            self.clipboard_thumbs.borrow_mut().clear();
+            self.notification_icons.borrow_mut().clear();
+            self.circle_images.borrow_mut().clear();
+        }
+        let has_query = if let Some(pr) = self.input_prompt.borrow().as_ref() {
+            !pr.saved_query.is_empty()
+        } else {
+            !self.menu.borrow().query.is_empty()
+        };
+        {
+            let mut menu = self.menu.borrow_mut();
+            let (cols, rows) = ring::explorer::windowed_grid_dimensions_with_bubble(
+                (f64::from(win_w), f64::from(win_h)),
+                1.0,
+                self.shows_launcher_bubble(),
+            );
+            menu.set_windowed(true);
+            menu.set_grid_dimensions(cols, rows);
+        }
+        {
+            let animate = self.animate.get();
+            let mut motion = self.motion.borrow_mut();
+            motion.set_windowed(true, animate);
+            motion.set_query_bar(has_query, false);
+        }
+
+        let new_window = gtk::Window::new(gtk::WindowType::Toplevel);
+        new_window.set_title("ReCircles");
+        new_window.set_app_paintable(true);
+        new_window.set_decorated(false);
+        // Map initially with fixed min==max size so tiling Wayland compositors
+        // auto-float it on frame 1; unlock resizing once mapped and floating.
+        new_window.set_resizable(false);
+        new_window.set_default_size(win_w, win_h);
+        new_window.set_size_request(win_w, win_h);
+        if let Some(visual) =
+            gtk::prelude::WidgetExt::screen(&new_window).and_then(|s| s.rgba_visual())
+        {
+            new_window.set_visual(Some(&visual));
+        }
+
+        let old_window = self.window.replace(new_window.clone());
+        old_window.remove(&self.overlay);
+        new_window.add(&self.overlay);
+        self.connect_window_signals(&new_window);
+        self.update_window_title();
+
+        old_window.hide();
+        // SAFETY: `self.overlay` was already removed from `old_window` and
+        // `self.window` now points to `new_window`, so no live children remain.
+        unsafe {
+            old_window.destroy();
+        }
+
+        self.painted_bounds.set(None);
+        new_window.show_all();
+        self.input.grab_focus();
+        if let Some(display) = gdk::Display::default() {
+            display.sync();
+        }
+
+        // Wait until Hyprland registers the mapped window and confirms floating=true,
+        // then unlock resizing so the window remains freely resizable afterward.
+        let pid = std::process::id();
+        let unlock_win = new_window.downgrade();
+        let unlock_resize = move || {
+            if let Some(win) = unlock_win.upgrade() {
+                win.set_size_request(min_w, min_h);
+                win.set_resizable(true);
+                win.resize(win_w, win_h);
+            }
+        };
+        let attempts = Cell::new(0u8);
+        glib::timeout_add_local(Duration::from_millis(15), move || {
+            let tries = attempts.get().saturating_add(1);
+            attempts.set(tries);
+            let use_toggle = tries >= 4;
+            match crate::pointer::hyprland_float_window(
+                pid, target_x, target_y, win_w, win_h, use_toggle,
+            ) {
+                crate::pointer::HyprlandFloatResult::Ok => {
+                    unlock_resize();
+                    glib::ControlFlow::Break
+                }
+                crate::pointer::HyprlandFloatResult::Unavailable => {
+                    // On non-Hyprland compositors, give the initial min==max commit a moment
+                    // to register floating before unlocking user resizing.
+                    if tries >= 8 {
+                        unlock_resize();
+                        glib::ControlFlow::Break
+                    } else {
+                        glib::ControlFlow::Continue
+                    }
+                }
+                crate::pointer::HyprlandFloatResult::NotReady if tries < 60 => {
+                    glib::ControlFlow::Continue
+                }
+                crate::pointer::HyprlandFloatResult::NotReady => {
+                    unlock_resize();
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+
+        self.refresh();
+    }
+
+    fn start_file_drag(self: &Rc<Self>, pending: PendingFileDrag, pos: (f64, f64)) {
+        self.menu.borrow_mut().pressed = None;
+        self.hover_position.set(None);
+        let targets = gtk::TargetList::new(&[
+            gtk::TargetEntry::new(
+                "text/uri-list",
+                gtk::TargetFlags::empty(),
+                DND_TARGET_URI_LIST,
+            ),
+            gtk::TargetEntry::new(
+                "x-special/gnome-copied-files",
+                gtk::TargetFlags::empty(),
+                DND_TARGET_GNOME_COPIED,
+            ),
+        ]);
+        targets.add_text_targets(DND_TARGET_TEXT);
+        let actions = gdk::DragAction::COPY | gdk::DragAction::MOVE | gdk::DragAction::LINK;
+        let hid_overlay = !self.windowed.get();
+        let count = pending.paths.len();
+        let icon = pending.icon;
+        let label = pending.label.clone();
+        self.active_file_drag.replace(Some(ActiveFileDrag {
+            paths: pending.paths,
+            label: pending.label,
+            delivered: false,
+            failed: false,
+            hid_overlay,
+        }));
+        let Some(ctx) = self.area.drag_begin_with_coordinates(
+            &targets,
+            actions,
+            1,
+            Some(&pending.press_event),
+            pos.0.round() as i32,
+            pos.1.round() as i32,
+        ) else {
+            self.active_file_drag.replace(None);
+            self.refresh();
+            return;
+        };
+        if let Some(surface) = ring::render_file_drag_icon(
+            &self.palette.get(),
+            icon,
+            &label,
+            count,
+            self.high_contrast.get(),
+            self.area.scale_factor(),
+        ) {
+            ctx.drag_set_icon_surface(&surface);
+        } else {
+            ctx.drag_set_icon_default();
+        }
+        if hid_overlay {
+            // Keep the origin wl_surface mapped so Wayland's wl_data_source stays alive,
+            // while making the fullscreen layer surface transparent and click-through so
+            // target windows underneath receive the drop directly.
+            let win = self.current_window();
+            win.set_keyboard_mode(KeyboardMode::None);
+            let empty = cairo::Region::create();
+            win.input_shape_combine_region(Some(&empty));
+            if let Some(gdk_win) = win.window() {
+                gdk_win.input_shape_combine_region(&empty, 0, 0);
+            }
+            self.drag_overlay_hidden.set(true);
+            self.painted_bounds.set(None);
+            self.area.queue_draw();
+            if let Some(display) = gdk::Display::default() {
+                display.flush();
+            }
+        }
+    }
+
     fn sync_appearance_flags(&self, appearance: &config::AppearanceConfig) {
         ring::set_font_family(&appearance.font);
         let flags = compute_appearance_flags(appearance);
         self.animate.set(flags.animate);
         self.animation_3d.set(flags.animation_3d);
-        self.high_contrast.set(flags.high_contrast);
-        self.solid.set(flags.solid);
+        let visual_changed = self.high_contrast.replace(flags.high_contrast) != flags.high_contrast
+            || self.solid.replace(flags.solid) != flags.solid;
         self.translucency.set(flags.translucency);
-        self.blur_pct.set(flags.blur_pct);
         self.blur_enabled.set(flags.blur_enabled);
-        self.ui_scale.set(flags.ui_scale);
-        self.painted_bounds.set(None);
+        let scale_changed = (self.ui_scale.replace(flags.ui_scale) - flags.ui_scale).abs() > 1e-4;
+        if scale_changed && !self.windowed.get() {
+            self.icons.borrow_mut().clear();
+            self.pending_icons.borrow_mut().clear();
+            self.clipboard_thumbs.borrow_mut().clear();
+            self.notification_icons.borrow_mut().clear();
+            self.circle_images.borrow_mut().clear();
+        }
+        if scale_changed || visual_changed {
+            self.painted_bounds.set(None);
+        }
     }
 
-    fn apply_config(&self, new_config: AppConfig) -> Result<(), String> {
-        let palette = new_config.colors.to_palette()?;
-        let keybinds = new_config.keybinds.compile()?;
-        self.store.save_config(&new_config)?;
+    fn apply_saved_config(&self, saved: SavedConfig) {
+        let SavedConfig {
+            config: new_config,
+            palette,
+            keybinds,
+        } = saved;
         let overflow_layout = new_config.appearance.overflow_layout;
         self.sync_appearance_flags(&new_config.appearance);
         self.config.replace(new_config);
         self.palette.set(palette);
         self.keybinds.replace(keybinds);
-        self.menu.borrow_mut().set_overflow_layout(overflow_layout);
+        let mut menu = self.menu.borrow_mut();
+        menu.set_overflow_layout(overflow_layout);
+        self.sync_menu_windowed(&mut menu);
+        drop(menu);
+        if self.windowed.get() {
+            self.current_window().set_size_request(
+                ring::explorer::WINDOW_MIN_W.round() as i32,
+                ring::explorer::WINDOW_MIN_H.round() as i32,
+            );
+        }
         self.painted_bounds.set(None);
-        Ok(())
+    }
+
+    fn icon_pixel_size(&self) -> i32 {
+        let eff_scale =
+            f64::from(self.area.scale_factor().max(1)) * self.active_ui_scale().max(1.0);
+        (64.0 * eff_scale).ceil() as i32
+    }
+
+    fn insert_icon(&self, name: &str, pixbuf: Option<gtk::gdk_pixbuf::Pixbuf>) {
+        let mut icons = self.icons.borrow_mut();
+        if icons.len() >= 128 && !icons.contains_key(name) {
+            icons.clear();
+        }
+        icons.insert(name.to_owned(), pixbuf);
+    }
+
+    fn load_icon_uncached(
+        &self,
+        name: &str,
+        size: i32,
+    ) -> (Option<gtk::gdk_pixbuf::Pixbuf>, bool) {
+        let path = if let Some(rest) = name.strip_prefix("~/") {
+            env::var_os("HOME").map(|home| PathBuf::from(home).join(rest))
+        } else {
+            let p = Path::new(name);
+            p.is_absolute().then(|| p.to_path_buf())
+        };
+        if let Some(path) = path {
+            let loaded = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, size, size, true).ok();
+            return (loaded, false);
+        }
+
+        let key = format!("{}|{}|{}", self.icon_theme_name, size, name);
+        let cached_path = self.icon_path_cache.borrow().get(&key).cloned();
+        if let Some(p) = cached_path
+            && Path::new(&p).is_file()
+        {
+            return (
+                gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(p, size, size, true).ok(),
+                false,
+            );
+        }
+
+        let mut dirty = false;
+        let loaded = gtk::IconTheme::default().and_then(|theme| {
+            let info = theme.lookup_icon(name, size, gtk::IconLookupFlags::FORCE_SIZE)?;
+            if let Some(filename) = info.filename() {
+                let path_str = filename.to_string_lossy();
+                if !path_str.ends_with("-symbolic.svg") {
+                    let mut cache = self.icon_path_cache.borrow_mut();
+                    if cache.len() >= 512 && !cache.contains_key(&key) {
+                        cache.clear();
+                    }
+                    cache.insert(key, path_str.into_owned());
+                    dirty = true;
+                }
+            }
+            info.load_icon().ok()
+        });
+        (loaded, dirty)
     }
 
     fn load_icon(&self, name: &str) -> Option<gtk::gdk_pixbuf::Pixbuf> {
         if let Some(cached) = self.icons.borrow().get(name) {
             return cached.clone();
         }
-        let size = 48 * self.area.scale_factor();
-        let path = if let Some(rest) = name.strip_prefix("~/") {
-            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(rest))
+        let size = self.icon_pixel_size();
+        let (loaded, dirty) = self.load_icon_uncached(name, size);
+        self.insert_icon(name, loaded.clone());
+        if dirty {
+            let snapshot = self.icon_path_cache.borrow().clone();
+            gio::spawn_blocking(move || save_icon_path_cache(snapshot));
+        }
+        loaded
+    }
+
+    fn schedule_icon_loader(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(p) = weak.upgrade() else {
+                return;
+            };
+            let batch: Vec<(String, i32)> = {
+                let mut pending = p.pending_icons.borrow_mut();
+                let take = pending.len().min(12);
+                pending.drain(..take).collect()
+            };
+            let mut any_loaded = false;
+            let mut any_dirty = false;
+            for (name, size) in batch {
+                let (loaded, dirty) = p.load_icon_uncached(&name, size);
+                if loaded.is_some() {
+                    any_loaded = true;
+                }
+                any_dirty |= dirty;
+                p.insert_icon(&name, loaded);
+            }
+            if any_dirty {
+                let snapshot = p.icon_path_cache.borrow().clone();
+                gio::spawn_blocking(move || save_icon_path_cache(snapshot));
+            }
+            if !p.pending_icons.borrow().is_empty() {
+                p.schedule_icon_loader();
+            } else {
+                p.icon_loader_scheduled.set(false);
+            }
+            if any_loaded {
+                p.refresh();
+            }
+        });
+    }
+
+    fn load_icon_async(self: &Rc<Self>, name: &str) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+        if let Some(cached) = self.icons.borrow().get(name) {
+            return cached.clone();
+        }
+        let size = self.icon_pixel_size();
+        self.insert_icon(name, None);
+        self.pending_icons.borrow_mut().push((name.to_owned(), size));
+        if !self.icon_loader_scheduled.replace(true) {
+            self.schedule_icon_loader();
+        }
+        None
+    }
+
+    fn load_circle_image(&self, src: &str) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+        let trimmed = src.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.circle_images.borrow().get(trimmed) {
+            return cached.clone();
+        }
+        let eff_scale =
+            f64::from(self.area.scale_factor().max(1)) * self.active_ui_scale().max(1.0);
+        let max_px = (320.0 * eff_scale).ceil() as i32;
+        let path = crate::circle::resolve_asset_path(self.store.dir(), trimmed);
+        let loaded = if path.is_file() {
+            gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(&path, max_px, max_px, true).ok()
         } else {
-            let p = std::path::Path::new(name);
-            p.is_absolute().then(|| p.to_path_buf())
-        };
-        let loaded = if let Some(path) = path {
-            gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, size, size, true).ok()
-        } else {
+            let icon_px = (64.0 * eff_scale).ceil() as i32;
             gtk::IconTheme::default()
                 .and_then(|theme| {
                     theme
-                        .load_icon(name, size, gtk::IconLookupFlags::FORCE_SIZE)
+                        .load_icon(trimmed, icon_px, gtk::IconLookupFlags::FORCE_SIZE)
                         .ok()
                 })
                 .flatten()
         };
-        self.icons
-            .borrow_mut()
-            .insert(name.to_string(), loaded.clone());
+        {
+            let mut cache = self.circle_images.borrow_mut();
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            cache.insert(trimmed.to_owned(), loaded.clone());
+        }
         loaded
     }
 
+    fn sync_circle_snapshot(&self) {
+        if let Some(cv) = self.circle_view.borrow().clone() {
+            self.last_circle_state.replace(Some(cv));
+        }
+    }
+
     fn place(self: &Rc<Self>, position: (f64, f64)) {
-        if self.animate.get() {
+        if let Some(morph) = self.island_morph.as_ref() {
+            let animate = self.animate.get() && morph.animate_override;
+            self.motion
+                .borrow_mut()
+                .start_island_morph_open(morph.from_local, animate);
+        } else if self.animate.get() {
             self.motion.borrow_mut().open();
         }
         self.anchor.set(Some(position));
-        self.window.set_keyboard_mode(KeyboardMode::Exclusive);
+        if !self.windowed.get() {
+            self.current_window()
+                .set_keyboard_mode(KeyboardMode::Exclusive);
+        }
         self.input.grab_focus();
+        let weak_op = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(p) = weak_op.upgrade() {
+                let had_op = p.file_op.borrow().is_some();
+                p.attach_existing_file_op();
+                if !had_op && p.file_op.borrow().is_some() {
+                    p.refresh();
+                }
+            }
+        });
         if let Some(start) = self.start.clone() {
             match start {
                 StartTarget::Builtin(mode) => self.enter(mode),
@@ -832,14 +2581,24 @@ impl Picker {
         }
     }
 
+    fn insert_clipboard_thumb(&self, id: String, pixbuf: Option<gtk::gdk_pixbuf::Pixbuf>) {
+        let mut thumbs = self.clipboard_thumbs.borrow_mut();
+        if thumbs.len() >= 64 && !thumbs.contains_key(&id) {
+            thumbs.clear();
+        }
+        thumbs.insert(id, pixbuf);
+    }
+
     fn load_clipboard_thumb(self: &Rc<Self>, id: &str) -> Option<gtk::gdk_pixbuf::Pixbuf> {
         if let Some(cached) = self.clipboard_thumbs.borrow().get(id) {
             return cached.clone();
         }
         // Mark pending so we spawn only one decode worker per image entry.
-        self.clipboard_thumbs.borrow_mut().insert(id.to_owned(), None);
+        self.insert_clipboard_thumb(id.to_owned(), None);
         let id_owned = id.to_owned();
-        let max_px = 64 * self.area.scale_factor().max(1);
+        let eff_scale =
+            f64::from(self.area.scale_factor().max(1)) * self.active_ui_scale().max(1.0);
+        let max_px = (96.0 * eff_scale).ceil() as i32;
         let p = self.clone();
         glib::MainContext::default().spawn_local(async move {
             let decode_id = id_owned.clone();
@@ -850,13 +2609,67 @@ impl Picker {
             let pixbuf = bytes
                 .as_deref()
                 .and_then(|raw| clipboard::thumbnail_from_bytes(raw, max_px));
-            p.clipboard_thumbs
-                .borrow_mut()
-                .insert(id_owned, pixbuf);
+            p.insert_clipboard_thumb(id_owned, pixbuf);
             if p.menu.borrow().mode == Mode::Clipboard {
                 p.refresh();
             }
         });
+        None
+    }
+
+    fn load_notification_icon(
+        &self,
+        item: &notifications::NotificationItem,
+    ) -> Option<gtk::gdk_pixbuf::Pixbuf> {
+        let eff_scale =
+            f64::from(self.area.scale_factor().max(1)) * self.active_ui_scale().max(1.0);
+        let size = (64.0 * eff_scale).ceil() as i32;
+        if let Some(path) = item
+            .icon_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let key = format!("path:{path}");
+            if let Some(cached) = self.notification_icons.borrow().get(&key) {
+                if cached.is_some() {
+                    return cached.clone();
+                }
+            } else {
+                let loaded = notifications::load_icon_from_path(path, size);
+                let mut cache = self.notification_icons.borrow_mut();
+                if cache.len() >= 128 {
+                    cache.clear();
+                }
+                cache.insert(key, loaded.clone());
+                if loaded.is_some() {
+                    return loaded;
+                }
+            }
+        }
+        if !item.app_icon.trim().is_empty()
+            && let Some(pb) = self.load_icon(item.app_icon.trim())
+        {
+            return Some(pb);
+        }
+        if let Some(entry) = item
+            .desktop_entry
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            let key = format!("desktop:{entry}");
+            if let Some(cached) = self.notification_icons.borrow().get(&key) {
+                return cached.clone();
+            }
+            let loaded = notifications::load_desktop_icon(entry, size);
+            let mut cache = self.notification_icons.borrow_mut();
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            cache.insert(key, loaded.clone());
+            return loaded;
+        }
         None
     }
 
@@ -871,71 +2684,204 @@ impl Picker {
             .and_then(|pr| pr.selected_button)
             .or_else(|| self.slider.borrow().as_ref().and_then(|s| s.selected_button));
         let menu = self.menu.borrow();
-        let items = menu
-            .visible()
+        let selection = self.file_selection.borrow();
+        let notif_selection = self.notification_selection.borrow();
+        let clipboard_selection = self.clipboard_selection.borrow();
+        let cfg = self.config.borrow();
+        let palette = self.palette.get();
+        let foreground_loading = self.foreground_loading.get().is_some();
+        let visible = if foreground_loading {
+            &[]
+        } else {
+            menu.visible()
+        };
+        let items = visible
             .iter()
             .map(|target| ring::Item {
                 label: target.label(),
                 icon: target.icon(),
                 pixbuf: match target {
-                    Target::App(app) if !app.icon.is_empty() => self.load_icon(&app.icon),
+                    Target::App(app) if !app.icon.is_empty() => self.load_icon_async(&app.icon),
                     Target::HomeEntry(entry) if !entry.icon.is_empty() => {
-                        self.load_icon(&entry.icon)
+                        self.load_icon_async(&entry.icon)
                     }
                     Target::CustomItem(item) if !item.icon.is_empty() => {
-                        self.load_icon(&item.icon)
+                        self.load_icon_async(&item.icon)
                     }
                     Target::Bluetooth(item) if !item.theme_icon.is_empty() => {
-                        self.load_icon(&item.theme_icon)
+                        self.load_icon_async(&item.theme_icon)
                     }
+                    Target::Notification(item) => self.load_notification_icon(item),
                     Target::Clipboard(item) => {
                         item.image_id().and_then(|id| self.load_clipboard_thumb(id))
                     }
                     Target::Settings(item) if !item.theme_icon.is_empty() => {
-                        self.load_icon(&item.theme_icon)
+                        self.load_icon_async(&item.theme_icon)
                     }
                     _ => None,
                 },
+                monochrome_icon: match target {
+                    Target::CustomItem(item) => item.monochrome_icon,
+                    _ => false,
+                },
+                accent: match target {
+                    Target::CustomItem(item) => item
+                        .accent
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|spec| {
+                            crate::circle::ColorSpec(spec.to_owned())
+                                .resolve_rgb(&palette, palette.accent_custom)
+                        }),
+                    _ => None,
+                },
                 active: target.is_active(),
+                mark: match target {
+                    Target::File(file) => selection.mark_for(&file.path).or_else(|| {
+                        (!file.is_home && cfg.files.is_favorite(&file.path))
+                            .then_some(FileMark::Favorite)
+                    }),
+                    Target::App(app) => cfg
+                        .apps
+                        .is_favorite(&app.id)
+                        .then_some(FileMark::Favorite),
+                    Target::Notification(item) => notif_selection.mark_for(item.id),
+                    Target::Clipboard(ClipboardEntry::Item(item)) => clipboard_selection
+                        .contains(&item.id)
+                        .then_some(FileMark::Delete),
+                    _ => None,
+                },
             })
             .collect();
+        drop(cfg);
         let mode = menu.mode;
-        let loading = !has_input && self.is_loading(mode);
+        let has_file_prompt = mode == Mode::Files && self.file_prompt.borrow().is_some();
+        let has_notif_prompt =
+            mode == Mode::Notifications && self.notification_prompt.borrow().is_some();
+        let progress_view = self.progress_view_active();
+        let shows_progress_ui = self.shows_launcher_progress();
+        let staging_animated = (mode == Mode::Files
+            && !has_input
+            && !has_file_prompt
+            && !progress_view
+            && selection.is_animated())
+            || (mode == Mode::Notifications
+                && !has_input
+                && !has_notif_prompt
+                && !progress_view
+                && self.open_notification.borrow().is_none()
+                && !notif_selection.is_empty())
+            || (mode == Mode::Clipboard
+                && self.clipboard_prompt.borrow().is_none()
+                && !clipboard_selection.is_empty());
+        drop(selection);
+        drop(notif_selection);
+        let windowed = self.windowed.get();
+        let has_query = if let Some(pr) = self.input_prompt.borrow().as_ref() {
+            !pr.saved_query.is_empty()
+        } else {
+            !menu.query.is_empty()
+        };
+        let effective_input = !progress_view && has_input;
+        let loading = progress_view || (!has_input && self.is_loading(mode));
         let loading_3d = loading && self.animation_3d.get();
         let loading_2d = loading && !self.animation_3d.get();
-        let list_active = !has_input
+        let has_circle = !effective_input && !loading && self.circle_view.borrow().is_some();
+        let circle_diameter = self
+            .circle_view
+            .borrow()
+            .as_ref()
+            .map_or(crate::circle::DEFAULT_CIRCLE_DIAMETER, ring::circle::CircleViewState::diameter);
+        let list_active = !windowed
+            && !effective_input
+            && !has_circle
             && menu.uses_list()
             && !loading
             && (!menu.entries.is_empty() || !menu.query.is_empty());
         let list_rows = menu.visible().len().max(1);
-        let box_active = !has_input && !list_active && menu.uses_box() && !loading;
-        let empty = !has_input
+        let box_active = if windowed {
+            !effective_input && !has_circle
+        } else {
+            !effective_input && !has_circle && !list_active && menu.uses_box() && !loading
+        };
+        let empty = !windowed
+            && !effective_input
+            && !has_circle
             && !list_active
             && !box_active
             && !loading
             && !self.is_catalog_pending(mode)
             && menu.entries.is_empty();
-        let selected = menu
-            .selected
-            .filter(|_| !has_input && !self.file_search_pending(mode));
+        let items = if progress_view { Vec::new() } else { items };
+        let selected = menu.selected.filter(|_| {
+            !progress_view
+                && !foreground_loading
+                && !effective_input
+                && !has_circle
+                && !self.file_search_pending(mode)
+        });
         drop(menu);
-        self.loading_accent.set(Some(self.mode_accent(mode)));
+        self.update_window_title();
+        let accent = if progress_view
+            && let Some(op) = self.file_op.borrow().as_ref()
+        {
+            Some(op.accent)
+        } else if has_file_prompt || has_notif_prompt {
+            None
+        } else {
+            Some(self.mode_accent(mode))
+        };
+        self.loading_accent.set(accent);
         if has_prompt {
             self.sync_input_snapshot();
         }
         if has_slider {
             self.sync_slider_snapshot();
         }
-        let slider_animating = self
-            .slider
-            .borrow()
-            .as_ref()
-            .is_some_and(ring::explorer::SliderState::is_animating);
-        let moving = {
+        if has_circle {
+            self.sync_circle_snapshot();
+        }
+        let slider_animating = !progress_view
+            && self
+                .slider
+                .borrow()
+                .as_ref()
+                .is_some_and(ring::explorer::SliderState::is_animating);
+        let circle_animating = has_circle
+            && self
+                .circle_view
+                .borrow()
+                .as_ref()
+                .is_some_and(ring::circle::CircleViewState::is_animating);
+        let progress_frac = if shows_progress_ui {
+            self.file_op
+                .borrow()
+                .as_ref()
+                .map(|op| op.progress_display().0)
+        } else {
+            None
+        };
+        let catalog_pending = !windowed
+            && !effective_input
+            && !has_circle
+            && !loading
+            && self.is_catalog_pending(mode);
+        let mut moving = {
             let mut motion = self.motion.borrow_mut();
-            if has_input {
+            motion.set_island_morph_defer_hole(catalog_pending);
+            if motion.island_morph_opening()
+                && box_active
+                && motion.box_mix() <= 0.05
+                && motion.island_morph_pose().is_some_and(|p| p.hole < 1.0)
+            {
+                motion.snap_box_direct_during_island_morph();
+            }
+            if effective_input {
                 motion.set_input(true);
                 motion.select_input_button(selected_btn);
+            } else if has_circle {
+                motion.set_circle(true, circle_diameter);
             } else {
                 if list_active {
                     motion.set_list(true, list_rows);
@@ -944,13 +2890,30 @@ impl Picker {
                     motion.set_list(false, 1);
                 }
                 motion.set_input(false);
+                motion.set_circle(false, circle_diameter);
             }
             let animate = self.animate.get();
+            let query_moving = motion.set_query_bar(has_query, animate);
+            let progress_moving = match progress_frac {
+                Some(frac) => motion.set_progress(true, frac, animate),
+                None => motion.set_progress(false, None, animate),
+            };
             motion.set_loading(loading_3d, animate)
                 | motion.set_empty(empty || loading_2d, loading_2d, animate)
+                | motion.set_staging(staging_animated, animate)
+                | query_moving
+                | progress_moving
                 | motion.update(items, selected, animate)
+                | motion.island_morph_active()
                 | (slider_animating && animate)
+                | (circle_animating && animate)
         };
+        if self.motion.borrow().island_morph_opening()
+            && let Some(target) = self.current_morph_target()
+        {
+            self.motion.borrow_mut().set_island_morph_open_target(target);
+            moving = true;
+        }
         self.redraw(moving);
     }
 
@@ -968,26 +2931,18 @@ impl Picker {
             .input
             .selection_bounds()
             .map(|(s, e)| ((s.max(0) as usize).min(char_count), (e.max(0) as usize).min(char_count)));
-        Some(ring::explorer::InputState {
-            title: pr.title.clone(),
-            placeholder: pr.placeholder.clone(),
-            text: pr.text.clone(),
-            error: pr.error.clone(),
-            password: pr.password,
-            reveal_password: pr.reveal_password,
+        Some(pr.to_input_state(
             cursor,
             selection,
-            selected_button: pr.selected_button,
-            pressed_button: pr.pressed_button,
-            shortcuts: self.keybinds.borrow().number_shortcuts,
-            accent: self.mode_accent(self.menu.borrow().mode),
-            color: pr.color,
-        })
+            self.keybinds.borrow().number_shortcuts,
+            self.mode_accent(self.menu.borrow().mode),
+        ))
     }
 
     fn sync_input_snapshot(&self) {
         if let Some(state) = self.current_input_state() {
-            self.last_input_state.replace(Some(state));
+            self.last_input_state
+                .replace(Some(sanitize_input_snapshot(state)));
         }
     }
 
@@ -999,9 +2954,14 @@ impl Picker {
 
     fn open_slider(self: &Rc<Self>, field: SliderField) {
         self.last_input_state.replace(None);
-        let current = field.get(&self.config.borrow().appearance);
+        let current = field.get(&self.config.borrow());
         let shortcuts = self.keybinds.borrow().number_shortcuts;
-        let accent = self.palette.get().accent_custom;
+        let palette = self.palette.get();
+        let accent = match field {
+            SliderField::FilesRecent => palette.accent_files,
+            SliderField::AppsRecent => palette.accent_apps,
+            SliderField::Translucency => palette.accent_custom,
+        };
         self.slider_original_value.set(Some(current));
         self.slider.replace(Some(ring::explorer::SliderState::new(
             field, current, shortcuts, accent,
@@ -1016,10 +2976,12 @@ impl Picker {
     fn apply_slider_live(&self, field: SliderField, value: u8) {
         {
             let mut cfg = self.config.borrow_mut();
-            field.set(&mut cfg.appearance, value);
+            field.set(&mut cfg, value);
         }
-        let appearance = self.config.borrow().appearance.clone();
-        self.sync_appearance_flags(&appearance);
+        if field.is_appearance() {
+            let appearance = self.config.borrow().appearance.clone();
+            self.sync_appearance_flags(&appearance);
+        }
         self.sync_slider_snapshot();
     }
 
@@ -1030,9 +2992,10 @@ impl Picker {
         self.slider_original_value.set(None);
         let val = s.value;
         let field = s.field;
+        let formatted = field.format_value(val);
         self.mutate_settings_config(
-            |cfg| field.set(&mut cfg.appearance, val),
-            format!("{} saved ({val}%)", field.label()),
+            |cfg| field.set(cfg, val),
+            format!("{} saved ({formatted})", field.label()),
         );
     }
 
@@ -1047,10 +3010,32 @@ impl Picker {
     }
 
     fn damage_rect(&self) -> Option<cairo::RectangleInt> {
-        let raw = if let Some(bounds) = self.box_bounds() {
+        let base = if let Some(bounds) = self.box_bounds() {
             bounds.damage_rect()
         } else {
             self.geometry()?.damage_rect(&self.motion.borrow())
+        };
+        let raw = if let Some(morph) = self.motion.borrow().island_morph_pose() {
+            let shell_rect = morph.damage_rect();
+            if morph.caption_alpha > 0.004 {
+                let scale = self.geometry().map_or(1.0, |g| g.scale()) * morph.content_scale;
+                let extra_top = if self.shows_launcher_bubble() {
+                    ring::PROGRESS_BUBBLE_BAND
+                } else {
+                    0.0
+                };
+                let cap_rect = cairo::RectangleInt::new(
+                    (morph.cx - 196.0 * scale).floor() as i32 - 4,
+                    (morph.cy - (228.0 + extra_top) * scale).floor() as i32 - 4,
+                    (392.0 * scale).ceil() as i32 + 8,
+                    ((494.0 + extra_top) * scale).ceil() as i32 + 8,
+                );
+                union_rect(union_rect(shell_rect, cap_rect), base)
+            } else {
+                shell_rect
+            }
+        } else {
+            base
         };
         clamp_rect(
             raw,
@@ -1083,9 +3068,13 @@ impl Picker {
             let p = self.clone();
             let previous = Cell::new(None);
             let started = glib::monotonic_time();
-            let mapped_at_start = self.window.is_mapped();
+            let tick_gen = self.tick_gen.get();
+            let mapped_at_start = self.current_window().is_mapped();
             self.area.add_tick_callback(move |_, clock| {
-                if mapped_at_start && !p.window.is_visible() {
+                if p.tick_gen.get() != tick_gen {
+                    return glib::ControlFlow::Break;
+                }
+                if mapped_at_start && !p.current_window().is_visible() {
                     p.ticking.set(false);
                     return glib::ControlFlow::Break;
                 }
@@ -1095,13 +3084,55 @@ impl Picker {
                     .and_then(|timings| timings.refresh_interval())
                     .map_or(0, |interval| interval.get() as i64);
                 let dt = tick_dt(&previous, now, started, mapped_at_start, refresh_us);
+                if p.shows_launcher_progress()
+                    && let Some(op) = p.file_op.borrow().as_ref()
+                {
+                    let frac = op.progress_display().0;
+                    let _ = p.motion.borrow_mut().set_progress(true, frac, p.animate.get());
+                }
+                if p.motion.borrow().island_morph_opening()
+                    && let Some(target) = p.current_morph_target()
+                {
+                    p.motion.borrow_mut().set_island_morph_open_target(target);
+                }
                 let mut moving = p.motion.borrow_mut().advance(dt);
+                if let Some(morph) = p.island_morph.as_ref()
+                    && let Some(pill) = morph.pending_close_pill.get()
+                    && p.motion.borrow().loading_pose().is_none()
+                {
+                    morph.pending_close_pill.set(None);
+                    let live_target = p.current_morph_target().unwrap_or(MorphTarget {
+                        rect: morph.from_local,
+                        hole: 0.0,
+                        prefer_ring_opacity: false,
+                    });
+                    p.motion
+                        .borrow_mut()
+                        .start_island_morph_close(live_target, pill, true);
+                    moving = true;
+                }
+                if p.motion.borrow().island_morph_finished_close() {
+                    p.ticking.set(false);
+                    p.finish_island_morph_close();
+                    return glib::ControlFlow::Break;
+                }
+                if p.shows_launcher_progress() && p.animate.get() {
+                    moving = true;
+                }
+                let mut slider_stepped = false;
                 if let Some(s) = p.slider.borrow_mut().as_mut() {
                     let reduced = !p.animate.get();
-                    moving |= s.step(dt, reduced);
+                    slider_stepped = s.step(dt, reduced);
+                    moving |= slider_stepped;
                 }
-                if p.slider.borrow().is_some() {
-                    p.sync_slider_snapshot();
+                let mut circle_stepped = false;
+                if p.input_prompt.borrow().is_none()
+                    && p.slider.borrow().is_none()
+                    && let Some(cv) = p.circle_view.borrow_mut().as_mut()
+                {
+                    let reduced = !p.animate.get();
+                    circle_stepped = cv.step(dt, reduced);
+                    moving |= circle_stepped;
                 }
                 if let Some(position) = p.hover_position.get() {
                     if p.slider.borrow().is_some() {
@@ -1113,10 +3144,12 @@ impl Picker {
                             if s.hovered != hit_track {
                                 s.hovered = hit_track;
                                 moving = true;
+                                slider_stepped = true;
                             }
                             if !s.dragging && s.selected_button != hit_btn {
                                 s.selected_button = hit_btn;
                                 moving |= p.motion.borrow_mut().select_input_button(hit_btn);
+                                slider_stepped = true;
                             }
                         }
                     } else if p.input_prompt.borrow().is_some() {
@@ -1128,6 +3161,20 @@ impl Picker {
                             pr.selected_button = hit_btn;
                             moving |= p.motion.borrow_mut().select_input_button(hit_btn);
                         }
+                    } else if p.circle_view.borrow().is_some() {
+                        if let Some(bounds) = p.box_bounds() {
+                            let reduced = !p.animate.get();
+                            let mut cv_guard = p.circle_view.borrow_mut();
+                            if let Some(cv) = cv_guard.as_mut()
+                                && cv.dragging_arc.is_none()
+                            {
+                                let hit_btn = cv.hit_button(bounds, position);
+                                if cv.set_selected_button(hit_btn, reduced) {
+                                    moving |= !reduced;
+                                    circle_stepped = true;
+                                }
+                            }
+                        }
                     } else {
                         let hit = p.hit(position);
                         let mut menu = p.menu.borrow_mut();
@@ -1136,6 +3183,12 @@ impl Picker {
                             moving |= p.motion.borrow_mut().select(hit);
                         }
                     }
+                }
+                if slider_stepped && p.slider.borrow().is_some() {
+                    p.sync_slider_snapshot();
+                }
+                if circle_stepped && p.circle_view.borrow().is_some() {
+                    p.sync_circle_snapshot();
                 }
                 p.queue_dirty();
                 if moving {
@@ -1149,27 +3202,61 @@ impl Picker {
     }
 
     fn geometry(&self) -> Option<Geometry> {
-        let (x, y) = self.anchor.get()?;
-        Some(Geometry::new_scaled(
-            self.area.allocated_width() as f64,
-            self.area.allocated_height() as f64,
+        let w = self.area.allocated_width() as f64;
+        let h = self.area.allocated_height() as f64;
+        let (x, y) = if self.windowed.get() {
+            (w * 0.5, h * 0.5)
+        } else {
+            self.anchor.get()?
+        };
+        Some(Geometry::new_scaled_with_bubble(
+            w,
+            h,
             x,
             y,
-            self.ui_scale.get(),
+            self.active_ui_scale(),
+            self.shows_launcher_bubble(),
         ))
     }
 
     fn box_bounds(&self) -> Option<ring::explorer::Bounds> {
+        let size = (
+            self.area.allocated_width() as f64,
+            self.area.allocated_height() as f64,
+        );
+        self.box_bounds_for_size(size)
+    }
+
+    fn box_bounds_for_size(&self, size: (f64, f64)) -> Option<ring::explorer::Bounds> {
         let menu = self.menu.borrow();
         let motion = self.motion.borrow();
-        if motion.loading_pose().is_some() {
+        let has_bubble = self.shows_launcher_bubble();
+        if self.windowed.get() {
+            let size = (size.0.max(1.0), size.1.max(1.0));
+            let has_query = if let Some(pr) = self.input_prompt.borrow().as_ref() {
+                !pr.saved_query.is_empty()
+            } else {
+                !menu.query.is_empty()
+            };
+            return Some(ring::explorer::Bounds::new_windowed_with_bubble(
+                size,
+                has_query,
+                &motion,
+                1.0,
+                has_bubble,
+            ));
+        }
+        if motion.loading_pose().is_some() || self.progress_view_active() {
             return None;
         }
         let has_prompt = self.input_prompt.borrow().is_some();
         let has_slider = self.slider.borrow().is_some();
         let has_input = has_prompt || has_slider;
-        let uses_list = menu.uses_list() && (!menu.entries.is_empty() || !menu.query.is_empty());
-        if !has_input && !menu.uses_box() && !uses_list && motion.panel_mix() <= 0.001 {
+        let has_circle = !has_input && self.circle_view.borrow().is_some();
+        let uses_list =
+            !has_circle && menu.uses_list() && (!menu.entries.is_empty() || !menu.query.is_empty());
+        if !has_input && !has_circle && !menu.uses_box() && !uses_list && motion.panel_mix() <= 0.001
+        {
             return None;
         }
         let has_query = if let Some(pr) = self.input_prompt.borrow().as_ref() {
@@ -1191,10 +3278,6 @@ impl Picker {
                 },
                 |pr| pr.color.is_some(),
             );
-        let size = (
-            self.area.allocated_width() as f64,
-            self.area.allocated_height() as f64,
-        );
         let anchor = self.anchor.get()?;
         let input_h = if is_color_picker {
             ring::explorer::COLOR_INPUT_H
@@ -1203,13 +3286,14 @@ impl Picker {
         } else {
             ring::explorer::INPUT_H
         };
-        Some(ring::explorer::Bounds::new_scaled_with_input_height(
+        Some(ring::explorer::Bounds::new_scaled_with_options(
             size,
             anchor,
             has_query,
             &motion,
             input_h,
             self.ui_scale.get(),
+            has_bubble,
         ))
     }
 
@@ -1218,7 +3302,10 @@ impl Picker {
     }
 
     fn hit(&self, position: (f64, f64)) -> Option<usize> {
-        if self.input_prompt.borrow().is_some() || self.slider.borrow().is_some() {
+        if self.input_prompt.borrow().is_some()
+            || self.slider.borrow().is_some()
+            || self.circle_view.borrow().is_some()
+        {
             return None;
         }
         let (uses_list, uses_box, total) = {
@@ -1251,9 +3338,220 @@ impl Picker {
         self.motion.borrow().hit(self.pointer_angle(position)?)
     }
 
+    fn shows_drives_with_menu(&self, menu: &Menu) -> bool {
+        !self.windowed.get()
+            && menu.mode == Mode::Files
+            && menu.query.is_empty()
+            && !menu.uses_box()
+            && !menu.uses_list()
+            && self.file_prompt.borrow().is_none()
+            && !self.progress_view_active()
+            && self.input_prompt.borrow().is_none()
+            && self.slider.borrow().is_none()
+            && self.circle_view.borrow().is_none()
+    }
+
+    fn hit_drive(&self, position: (f64, f64)) -> Option<usize> {
+        let menu = self.menu.borrow();
+        if !self.shows_drives_with_menu(&menu) {
+            return None;
+        }
+        drop(menu);
+        let motion = self.motion.borrow();
+        if motion.panel_mix() > 0.05 {
+            return None;
+        }
+        let drives = self.drives.borrow();
+        if drives.is_empty() {
+            return None;
+        }
+        let chips = build_drive_chips(&drives, None, None);
+        self.geometry()?
+            .hit_drive(position.0, position.1, &motion, &chips)
+    }
+
+    fn ensure_volume_monitor(self: &Rc<Self>) {
+        if self.volume_monitor.borrow().is_some() {
+            return;
+        }
+        let monitor = gio::VolumeMonitor::get();
+        let make_cb = || {
+            let weak = Rc::downgrade(self);
+            move || {
+                if let Some(p) = weak.upgrade()
+                    && p.menu.borrow().mode == Mode::Files
+                {
+                    p.reload_drives();
+                }
+            }
+        };
+        let cb = make_cb();
+        monitor.connect_mount_added(move |_, _| cb());
+        let cb = make_cb();
+        monitor.connect_mount_removed(move |_, _| cb());
+        let cb = make_cb();
+        monitor.connect_volume_added(move |_, _| cb());
+        let cb = make_cb();
+        monitor.connect_volume_removed(move |_, _| cb());
+        let cb = make_cb();
+        monitor.connect_drive_connected(move |_, _| cb());
+        let cb = make_cb();
+        monitor.connect_drive_disconnected(move |_, _| cb());
+        self.volume_monitor.replace(Some(monitor));
+    }
+
+    fn reload_drives(self: &Rc<Self>) {
+        self.ensure_volume_monitor();
+        let rev = self.drives_gen.get().wrapping_add(1);
+        self.drives_gen.set(rev);
+        let p = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let list = gio::spawn_blocking(drives::list)
+                .await
+                .expect("drives worker");
+            if p.drives_gen.get() != rev {
+                return;
+            }
+            let changed = *p.drives.borrow() != list;
+            if changed {
+                p.drives.replace(list);
+                let len = p.drives.borrow().len();
+                if p.hovered_drive.get().is_some_and(|i| i >= len) {
+                    p.hovered_drive.set(None);
+                }
+                if p.pressed_drive.get().is_some_and(|(i, _)| i >= len) {
+                    p.pressed_drive.set(None);
+                }
+                if p.menu.borrow().mode == Mode::Files && p.menu.borrow().query.is_empty() {
+                    if let Some(pos) = p.hover_position.get() {
+                        p.hover(Some(pos));
+                    }
+                    p.queue_dirty();
+                }
+            }
+        });
+    }
+
+    fn open_drive_mountpoint(self: &Rc<Self>, mountpoint: &Path) {
+        let path = format!("{}/", mountpoint.to_string_lossy().trim_end_matches('/'));
+        let current = self.input.text();
+        self.push_back(current.as_str());
+        self.hovered_drive.set(None);
+        self.pressed_drive.set(None);
+        self.motion.borrow_mut().kick_nav(1.0, self.animate.get());
+        self.set_input(&path);
+    }
+
+    fn activate_drive(self: &Rc<Self>, idx: usize, secondary: bool) {
+        if self.busy_message.borrow().is_some() {
+            return;
+        }
+        let Some(drive) = self.drives.borrow().get(idx).cloned() else {
+            return;
+        };
+        if secondary {
+            let Some(mountpoint) = drive.mountpoint.clone() else {
+                return;
+            };
+            let op_id = self.op_gen.get().wrapping_add(1);
+            self.op_gen.set(op_id);
+            self.hovered_drive.set(None);
+            self.pressed_drive.set(None);
+            self.set_busy(Some(format!("Unmounting {}…", drive.label)));
+            let label = drive.label.clone();
+            let device = drive.device.clone();
+            let p = self.clone();
+            glib::MainContext::default().spawn_local(async move {
+                let res = gio::spawn_blocking(move || drives::unmount(&device, &mountpoint))
+                    .await
+                    .expect("drive unmount worker");
+                if p.op_gen.get() != op_id {
+                    return;
+                }
+                p.set_busy(None);
+                match res {
+                    Ok(()) => {
+                        p.reload_drives();
+                        p.show_notice(format!("Unmounted {label}"));
+                    }
+                    Err(err) => p.error(err),
+                }
+            });
+            return;
+        }
+
+        if let Some(mountpoint) = drive.mountpoint.as_deref() {
+            self.open_drive_mountpoint(mountpoint);
+            return;
+        }
+
+        let op_id = self.op_gen.get().wrapping_add(1);
+        self.op_gen.set(op_id);
+        self.hovered_drive.set(None);
+        self.pressed_drive.set(None);
+        self.set_busy(Some(format!("Mounting {}…", drive.label)));
+        let device = drive.device.clone();
+        let p = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let dev_first = device.clone();
+            let first = gio::spawn_blocking(move || drives::mount(&dev_first, false))
+                .await
+                .expect("drive mount worker");
+            if p.op_gen.get() != op_id {
+                return;
+            }
+            let outcome = match first {
+                Err(MountError::NeedsAuth) => {
+                    let hid_overlay = !p.windowed.get();
+                    if hid_overlay {
+                        let win = p.current_window();
+                        win.hide();
+                        if let Some(display) = gdk::Display::default() {
+                            display.sync();
+                        }
+                    }
+                    let dev_auth = device.clone();
+                    let res = gio::spawn_blocking(move || drives::mount(&dev_auth, true))
+                        .await
+                        .expect("drive interactive mount worker");
+                    if hid_overlay {
+                        let win = p.current_window();
+                        win.show();
+                        p.input.grab_focus();
+                        p.queue_dirty();
+                    }
+                    res
+                }
+                other => other,
+            };
+            if p.op_gen.get() != op_id {
+                return;
+            }
+            p.set_busy(None);
+            match outcome {
+                Ok(mountpoint) => {
+                    p.reload_drives();
+                    if p.menu.borrow().mode == Mode::Files && p.menu.borrow().query.is_empty() {
+                        p.open_drive_mountpoint(&mountpoint);
+                    }
+                }
+                Err(MountError::NeedsAuth) => {
+                    p.error("Authentication required to mount drive".into())
+                }
+                Err(MountError::Message(err)) => p.error(err),
+            }
+        });
+    }
+
     fn dismiss_at(&self, position: (f64, f64)) -> bool {
+        if self.windowed.get() {
+            return false;
+        }
         if let Some(bounds) = self.box_bounds() {
             return !bounds.contains(position);
+        }
+        if self.hit_drive(position).is_some() {
+            return false;
         }
         self.pointer_angle(position).is_none()
             || (self.menu.borrow().visible().is_empty()
@@ -1331,14 +3629,43 @@ impl Picker {
             self.redraw(moving && animate);
             return;
         }
-        let selected = position.and_then(|pos| self.hit(pos));
+        if self.circle_view.borrow().is_some() {
+            let bounds = self.box_bounds();
+            let reduced = !self.animate.get();
+            let changed = {
+                let mut cv_guard = self.circle_view.borrow_mut();
+                if let Some(cv) = cv_guard.as_mut() {
+                    let hit_btn = position.and_then(|pos| bounds.and_then(|b| cv.hit_button(b, pos)));
+                    cv.set_selected_button(hit_btn, reduced)
+                } else {
+                    false
+                }
+            };
+            if !changed {
+                return;
+            }
+            self.sync_circle_snapshot();
+            self.redraw(!reduced);
+            return;
+        }
+        let drive_hit = position.and_then(|pos| self.hit_drive(pos));
+        let prev_drive = self.hovered_drive.replace(drive_hit);
+        let drive_changed = prev_drive != drive_hit;
+        let selected = if drive_hit.is_some() {
+            None
+        } else {
+            position.and_then(|pos| self.hit(pos))
+        };
         let mut menu = self.menu.borrow_mut();
-        if menu.selected == selected {
+        if !drive_changed && menu.selected == selected {
             return;
         }
         menu.selected = selected;
-        if selected.is_some()
-            && matches!(menu.mode, Mode::Wifi | Mode::Bluetooth | Mode::Settings)
+        if (selected.is_some() || drive_hit.is_some())
+            && matches!(
+                menu.mode,
+                Mode::Files | Mode::Wifi | Mode::Bluetooth | Mode::Notifications | Mode::Settings
+            )
             && self.provider_error.borrow().is_none()
         {
             menu.message.clear();
@@ -1382,6 +3709,20 @@ impl Picker {
         self.programmatic_input.set(false);
     }
 
+    fn set_input_password_mode(&self, password: bool) {
+        self.input.set_visibility(!password);
+        self.input.set_input_purpose(if password {
+            gtk::InputPurpose::Password
+        } else {
+            gtk::InputPurpose::FreeForm
+        });
+    }
+
+    fn clear_sensitive_entry(&self) {
+        self.set_input("");
+        self.set_input_password_mode(false);
+    }
+
     fn push_back(&self, query: &str) {
         let mut stack = self.back_stack.borrow_mut();
         if stack.last().map(String::as_str) != Some(query) {
@@ -1400,12 +3741,16 @@ impl Picker {
     }
 
     fn is_loading(&self, mode: Mode) -> bool {
+        if self.progress_view_active() || self.foreground_loading.get().is_some() {
+            return true;
+        }
         if self.provider_error.borrow().is_some() {
             return false;
         }
         match mode {
-            Mode::Wifi => self.wifi_state.borrow().is_none() || self.network_scanning.get(),
-            Mode::Bluetooth => self.bt_state.borrow().is_none() || self.network_scanning.get(),
+            Mode::Files => false,
+            Mode::Wifi => self.wifi_state.borrow().is_none() || self.network_loading.get(),
+            Mode::Bluetooth => self.bt_state.borrow().is_none() || self.network_loading.get(),
             Mode::Custom => self.custom_loading.get() && self.custom_loading_spin.get(),
             _ => false,
         }
@@ -1420,8 +3765,9 @@ impl Picker {
             Mode::Files => self.file_worker.get(),
             Mode::Apps => self.apps.borrow().is_none(),
             Mode::Windows => self.windows.borrow().is_none(),
-            Mode::Wifi => self.wifi_state.borrow().is_none() || self.network_scanning.get(),
-            Mode::Bluetooth => self.bt_state.borrow().is_none() || self.network_scanning.get(),
+            Mode::Wifi => self.wifi_state.borrow().is_none() || self.network_loading.get(),
+            Mode::Bluetooth => self.bt_state.borrow().is_none() || self.network_loading.get(),
+            Mode::Notifications => self.notification_items.borrow().is_none(),
             Mode::Clipboard => self.clipboard_items.borrow().is_none(),
             Mode::Custom => self.custom_loading.get(),
         }
@@ -1435,6 +3781,7 @@ impl Picker {
             Mode::Windows => palette.accent_windows,
             Mode::Wifi => palette.accent_wifi,
             Mode::Bluetooth => palette.accent_bluetooth,
+            Mode::Notifications => palette.accent_notifications,
             Mode::Clipboard => palette.accent_clipboard,
             Mode::Home | Mode::Custom | Mode::Settings => palette.accent_custom,
         }
@@ -1443,32 +3790,25 @@ impl Picker {
     fn connect(self: &Rc<Self>) {
         // GTK can give a remapped window a new wl_surface. Bind the effect
         // once mapped (falling back to the first painted frame) and release it on unmap.
-        let blur: Rc<RefCell<Option<Option<Blur>>>> = Rc::new(RefCell::new(None));
-        let mapped_blur = blur.clone();
-        let p = self.clone();
-        self.window.connect_unmap(move |_| {
-            mapped_blur.borrow_mut().take();
-            p.painted_bounds.set(None);
-        });
-        let pre_blur = blur.clone();
-        let p = self.clone();
-        // GTK3 on Wayland emits `map` (not X11's `map-event`) once `wl_surface` exists.
-        self.window.connect_map(move |_| {
-            if p.blur_enabled.get() {
-                let mut binding = pre_blur.borrow_mut();
-                if binding.is_none()
-                    && let Some(effect) = Blur::attach(&p.window)
-                {
-                    *binding = Some(Some(effect));
-                }
-            }
-        });
+        let initial_window = self.current_window();
+        self.connect_window_signals(&initial_window);
         let size_alloc = Cell::new((0, 0));
         let p = self.clone();
         self.area.connect_size_allocate(move |_, alloc| {
             let size = (alloc.width(), alloc.height());
             if size_alloc.replace(size) != size {
                 p.painted_bounds.set(None);
+                if p.windowed.get() && size.0 > 1 && size.1 > 1 {
+                    let (cols, rows) = ring::explorer::windowed_grid_dimensions_with_bubble(
+                        (f64::from(size.0), f64::from(size.1)),
+                        1.0,
+                        p.shows_launcher_bubble(),
+                    );
+                    let changed = p.menu.borrow_mut().set_grid_dimensions(cols, rows);
+                    if changed {
+                        p.refresh();
+                    }
+                }
             }
         });
         let p = self.clone();
@@ -1477,16 +3817,49 @@ impl Picker {
             cr.set_source_rgba(0., 0., 0., 0.);
             let _ = cr.paint();
             cr.set_operator(cairo::Operator::Over);
+            if p.island_morph
+                .as_ref()
+                .is_some_and(|m| m.handoff_clear_exit.get())
+            {
+                p.clear_blur_effect();
+                p.painted_bounds.set(None);
+                if let Some(morph) = p.island_morph.as_ref()
+                    && !morph.exit_scheduled.replace(true)
+                {
+                    let picker = p.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(display) = gdk::Display::default() {
+                            display.flush();
+                        }
+                        picker.hide_and_quit_now();
+                    });
+                }
+                return glib::Propagation::Stop;
+            }
+            if p.drag_overlay_hidden.get() {
+                p.clear_blur_effect();
+                p.painted_bounds.set(None);
+                return glib::Propagation::Stop;
+            }
             if let Some(g) = p.geometry() {
+                if !p.windowed.get()
+                    && let Some(morph) = p.island_morph.as_ref()
+                    && !morph.hide_scheduled.replace(true)
+                {
+                    // Notify ReIsland right after GTK finishes committing frame 0
+                    // so ReIsland never disappears before ReCircles covers its rect.
+                    let picker_for_hide = p.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(display) = gdk::Display::default() {
+                            display.flush();
+                        }
+                        if let Some(morph) = picker_for_hide.island_morph.as_ref() {
+                            morph.channel.borrow_mut().notify_hide();
+                        }
+                    });
+                }
                 let bounds = p.box_bounds();
-                let current_rect = clamp_rect(
-                    match bounds {
-                        Some(bounds) => bounds.damage_rect(),
-                        None => g.damage_rect(&p.motion.borrow()),
-                    },
-                    p.area.allocated_width(),
-                    p.area.allocated_height(),
-                );
+                let current_rect = p.damage_rect();
                 let clip_rects = clip_rects_from_context(cr);
                 // Skip unrelated partial exposes (such as the invisible Entry
                 // at (0, 0)) that do not touch the picker at all.
@@ -1498,34 +3871,24 @@ impl Picker {
                 {
                     return glib::Propagation::Stop;
                 }
+                p.bubble_rect.set(None);
                 let translucency = p.translucency.get();
-                let blur_pct = p.blur_pct.get();
-                let blurred_backdrop = if blur_pct > 0 && translucency > 0 && !p.high_contrast.get()
-                {
-                    p.backdrop.borrow_mut().as_mut().and_then(|bd| {
-                        bd.blurred(
-                            blur_pct,
-                            p.area.allocated_width() as f64,
-                            p.area.allocated_height() as f64,
-                        )
-                    })
-                } else {
-                    None
-                };
-                let blur_wanted = p.blur_enabled.get() && blurred_backdrop.is_none();
-                let mut binding = blur.borrow_mut();
+                let blur_wanted = p.blur_enabled.get();
+                let mut binding = p.blur.borrow_mut();
                 match (blur_wanted, binding.as_ref()) {
                     (false, Some(Some(_))) | (true, Some(None)) => {
                         *binding = None;
+                        p.last_blur_rects.borrow_mut().take();
                     }
                     _ => {}
                 }
+                let current_win = p.current_window();
                 let effect = binding
                     .get_or_insert_with(|| {
                         if !blur_wanted {
                             None
                         } else {
-                            Blur::attach(&p.window)
+                            Blur::attach_nonblocking(&current_win)
                         }
                     })
                     .as_mut();
@@ -1533,112 +3896,345 @@ impl Picker {
                 let menu = p.menu.borrow();
                 let pending = p.file_search_pending(menu.mode);
                 let loading = p.is_loading(menu.mode);
+                let progress_view = p.progress_view_active();
+                let hide_entries = progress_view || p.foreground_loading.get().is_some();
+                let shows_progress_ui = p.shows_launcher_progress();
                 let palette = p.palette.get();
+                let motion_borrow = p.motion.borrow();
+                let file_op_info = if shows_progress_ui {
+                    p.file_op.borrow().as_ref().map(|op| {
+                        let (raw_frac, raw_label, percent) = op.progress_display();
+                        let frac = raw_frac.map(|_| motion_borrow.progress_visual());
+                        let phase = motion_borrow.progress_phase();
+                        let cancelling = op.is_cancelling();
+                        let label = if cancelling {
+                            "Cancelling…".to_owned()
+                        } else {
+                            raw_label
+                        };
+                        let status = if cancelling {
+                            "Cancelling…".to_owned()
+                        } else if p.windowed.get() {
+                            "Esc to close".to_owned()
+                        } else {
+                            "Esc or click outside to close".to_owned()
+                        };
+                        (op.title.clone(), op.accent, frac, phase, label, percent, status)
+                    })
+                } else {
+                    None
+                };
+                let staging_badge_owned = if menu.mode == Mode::Files
+                    && !progress_view
+                    && p.file_prompt.borrow().is_none()
+                {
+                    p.file_selection.borrow().badge()
+                } else if menu.mode == Mode::Notifications
+                    && !progress_view
+                    && p.notification_prompt.borrow().is_none()
+                    && p.open_notification.borrow().is_none()
+                {
+                    p.notification_selection.borrow().badge()
+                } else if menu.mode == Mode::Clipboard && p.clipboard_prompt.borrow().is_none() {
+                    let count = p.clipboard_selection.borrow().len();
+                    (count > 0).then(|| (FileMark::Delete, format!("Delete {count}")))
+                } else {
+                    None
+                };
+                let drives_borrow = p.drives.borrow();
+                let show_drives = p.shows_drives_with_menu(&menu) && !drives_borrow.is_empty();
+                let drive_chips = if show_drives {
+                    build_drive_chips(
+                        &drives_borrow,
+                        p.hovered_drive.get(),
+                        p.pressed_drive.get(),
+                    )
+                } else {
+                    Vec::new()
+                };
+                let hovered_drive_detail = show_drives
+                    .then(|| p.hovered_drive.get().and_then(|i| drives_borrow.get(i)))
+                    .flatten()
+                    .map(DriveEntry::detail);
+                let status_text = if let Some(field) = p.key_capture.get() {
+                    format!(
+                        "Press a key combination for {}… (Esc to cancel)",
+                        field.label()
+                    )
+                } else if progress_view
+                    && let Some((_, _, _, _, _, _, ref op_status)) = file_op_info
+                {
+                    op_status.clone()
+                } else if let Some(status) = p.foreground_loading.get() {
+                    status.to_owned()
+                } else if let Some(busy) = p.busy_message.borrow().as_ref() {
+                    busy.clone()
+                } else if pending || loading {
+                    String::new()
+                } else if let Some(detail) = hovered_drive_detail {
+                    detail
+                } else if p.pick_files && menu.message.is_empty() {
+                    format!("{} selected · Ctrl+S / right-click to select · Ctrl+A for all · Enter to send", p.file_selection.borrow().paths.len())
+                } else if menu.mode == Mode::Files
+                    && menu.message.is_empty()
+                    && menu.selected.is_none()
+                    && p.file_prompt.borrow().is_none()
+                    && let Some(hint) = p.file_selection.borrow().idle_hint()
+                {
+                    hint
+                } else if menu.mode == Mode::Notifications
+                    && menu.message.is_empty()
+                    && menu.selected.is_none()
+                    && p.notification_prompt.borrow().is_none()
+                    && p.open_notification.borrow().is_none()
+                    && let Some(hint) = p.notification_selection.borrow().idle_hint()
+                {
+                    hint
+                } else {
+                    menu.status()
+                };
+                let title_str = if progress_view {
+                    file_op_info
+                        .as_ref()
+                        .map_or(menu.title(), |(t, ..)| t.as_str())
+                } else {
+                    menu.title()
+                };
+                let query_str = if progress_view {
+                    ""
+                } else {
+                    menu.query.as_str()
+                };
                 let view = ring::View {
-                    motion: &p.motion.borrow(),
+                    motion: &motion_borrow,
                     palette: &palette,
-                    count: menu.visible().len(),
-                    pressed: menu.pressed.filter(|_| !pending).map(|(i, _)| i),
-                    title: menu.title(),
-                    query: &menu.query,
-                    suggestion: if !pending && p.can_suggest(&menu.query) {
+                    count: if hide_entries { 0 } else { menu.visible().len() },
+                    pressed: menu
+                        .pressed
+                        .filter(|_| !pending && !hide_entries)
+                        .map(|(i, _)| i),
+                    title: title_str,
+                    query: query_str,
+                    suggestion: if !hide_entries
+                        && !pending
+                        && p.can_suggest(&menu.query)
+                    {
                         menu.suggestion().map_or("", |(_, suffix)| suffix)
                     } else {
                         ""
                     },
-                    status: &if let Some(field) = p.key_capture.get() {
-                        format!(
-                            "Press a key combination for {}… (Esc to cancel)",
-                            field.label()
-                        )
-                    } else if let Some(busy) = p.busy_message.borrow().as_ref() {
-                        busy.clone()
-                    } else if pending || loading {
-                        String::new()
-                    } else {
-                        menu.status()
-                    },
-                    page: (menu.pages() > 1).then(|| (menu.page() + 1, menu.pages())),
+                    status: &status_text,
+                    page: (!hide_entries && menu.pages() > 1)
+                        .then(|| (menu.page() + 1, menu.pages())),
                     high_contrast: p.high_contrast.get(),
                     solid: p.solid.get(),
                     translucency,
-                    blur: blur_pct,
+                    blur: blur_wanted,
                     blur_available,
-                    backdrop: blurred_backdrop.as_ref(),
                     loading_accent: p
                         .loading_accent
                         .get()
-                        .or_else(|| Some(p.mode_accent(menu.mode))),
+                        .or_else(|| {
+                            (p.file_prompt.borrow().is_none()
+                                && p.notification_prompt.borrow().is_none())
+                            .then(|| p.mode_accent(menu.mode))
+                        }),
+                    focus_item_accent: !progress_view && menu.mode == Mode::Home,
+                    staging_badge: staging_badge_owned
+                        .as_ref()
+                        .map(|(mark, label)| ring::StagingBadge {
+                            mark: *mark,
+                            label: label.as_str(),
+                        }),
+                    progress: file_op_info.as_ref().map(
+                        |(op_title, accent, fraction, phase, label, percent, _)| ring::ProgressBar {
+                            title: op_title.as_str(),
+                            fraction: *fraction,
+                            phase: *phase,
+                            label: label.as_str(),
+                            percent: percent.as_str(),
+                            accent: *accent,
+                            full_view: progress_view,
+                            bubble_rect: Some(&p.bubble_rect),
+                        },
+                    ),
+                    drives: &drive_chips,
                 };
-                let result = match bounds {
-                    Some(bounds) => {
-                        let motion_ref = p.motion.borrow();
-                        let has_prompt = p.input_prompt.borrow().is_some();
-                        let has_slider = p.slider.borrow().is_some();
-                        let has_input = has_prompt || has_slider;
-                        let has_snapshot = p.last_input_state.borrow().is_some()
-                            || p.last_slider_state.borrow().is_some();
-                        let uses_list = menu.uses_list()
-                            && (!menu.entries.is_empty() || !menu.query.is_empty());
-                        let draw_as_input = has_input
+                let morph_pose = (!p.windowed.get())
+                    .then(|| motion_borrow.island_morph_pose())
+                    .flatten();
+                let draw_bounds_content = |cr: &cairo::Context,
+                                           bounds: ring::explorer::Bounds|
+                 -> Result<cairo::Region, cairo::Error> {
+                    let motion_ref = p.motion.borrow();
+                    let has_prompt = p.input_prompt.borrow().is_some();
+                    let has_slider = p.slider.borrow().is_some();
+                    let has_input = has_prompt || has_slider;
+                    let has_snapshot = p.last_input_state.borrow().is_some()
+                        || p.last_slider_state.borrow().is_some();
+                    let has_circle = !has_input && p.circle_view.borrow().is_some();
+                    let has_circle_snapshot = p.last_circle_state.borrow().is_some();
+                    let uses_list = !has_circle
+                        && menu.uses_list()
+                        && (!menu.entries.is_empty() || !menu.query.is_empty());
+                    let draw_as_input = has_input
+                        || (!menu.uses_box()
+                            && !uses_list
+                            && !has_circle
+                            && motion_ref.input_mix() > 0.001
+                            && motion_ref.input_mix() >= motion_ref.circle_mix()
+                            && has_snapshot)
+                        || (motion_ref.input_mix()
+                            > motion_ref
+                                .box_mix()
+                                .max(motion_ref.list_mix())
+                                .max(motion_ref.circle_mix())
+                            && has_snapshot);
+                    let draw_as_circle = !draw_as_input
+                        && (has_circle
                             || (!menu.uses_box()
                                 && !uses_list
-                                && motion_ref.input_mix() > 0.001
-                                && has_snapshot)
-                            || (motion_ref.input_mix()
+                                && motion_ref.circle_mix() > 0.001
+                                && has_circle_snapshot)
+                            || (motion_ref.circle_mix()
                                 > motion_ref.box_mix().max(motion_ref.list_mix())
-                                && has_snapshot);
-                        let draw_as_list = !draw_as_input
-                            && (uses_list || motion_ref.list_mix() > motion_ref.box_mix());
-                        drop(motion_ref);
-                        if draw_as_input {
-                            if has_slider
-                                || (!has_prompt
-                                    && p.last_input_state.borrow().is_none()
-                                    && p.last_slider_state.borrow().is_some())
-                            {
-                                let state = p
-                                    .slider
-                                    .borrow()
-                                    .clone()
-                                    .or_else(|| p.last_slider_state.borrow().clone())
-                                    .unwrap();
-                                ring::explorer::draw_slider(cr, bounds, &view, &state)
-                            } else {
-                                let state = p
-                                    .current_input_state()
-                                    .or_else(|| p.last_input_state.borrow().clone())
-                                    .unwrap();
-                                ring::explorer::draw_input(cr, bounds, &view, &state)
-                            }
-                        } else if draw_as_list {
-                            ring::explorer::draw_list(
-                                cr,
-                                bounds,
-                                &view,
-                                &ring::explorer::ListState {
-                                    first: menu.first_visible,
-                                    total: menu.entries.len(),
-                                    selected: menu.selected.filter(|_| !pending),
-                                    dragging_thumb: p.thumb_grab.get().is_some(),
-                                },
-                            )
+                                && has_circle_snapshot));
+                    let draw_as_list = !p.windowed.get()
+                        && !draw_as_input
+                        && !draw_as_circle
+                        && (uses_list || motion_ref.list_mix() > motion_ref.box_mix());
+                    drop(motion_ref);
+                    if progress_view && p.windowed.get() {
+                        ring::explorer::draw(
+                            cr,
+                            bounds,
+                            &view,
+                            &ring::explorer::GridState {
+                                first: 0,
+                                total: 0,
+                                selected: None,
+                                shortcuts: false,
+                                dragging_thumb: false,
+                            },
+                        )
+                    } else if draw_as_input {
+                        if has_slider
+                            || (!has_prompt
+                                && p.last_input_state.borrow().is_none()
+                                && p.last_slider_state.borrow().is_some())
+                        {
+                            let state = p
+                                .slider
+                                .borrow()
+                                .clone()
+                                .or_else(|| p.last_slider_state.borrow().clone())
+                                .unwrap();
+                            ring::explorer::draw_slider(cr, bounds, &view, &state)
                         } else {
-                            ring::explorer::draw(
-                                cr,
-                                bounds,
-                                &view,
-                                &ring::explorer::GridState {
-                                    first: menu.first_visible,
-                                    total: menu.entries.len(),
-                                    selected: menu.selected.filter(|_| !pending),
-                                    shortcuts: p.keybinds.borrow().number_shortcuts,
-                                    dragging_thumb: p.thumb_grab.get().is_some(),
-                                },
-                            )
+                            let state = p
+                                .current_input_state()
+                                .or_else(|| p.last_input_state.borrow().clone())
+                                .unwrap();
+                            ring::explorer::draw_input(cr, bounds, &view, &state)
                         }
+                    } else if draw_as_circle {
+                        let help_key = p.config.borrow().keybinds.help_key_label();
+                        if has_circle {
+                            let mut guard = p.circle_view.borrow_mut();
+                            if let Some(state) = guard.as_mut() {
+                                ring::circle::draw_circle(
+                                    cr,
+                                    bounds,
+                                    &view,
+                                    state,
+                                    help_key.as_deref(),
+                                )
+                            } else {
+                                Ok(cairo::Region::create())
+                            }
+                        } else {
+                            let mut guard = p.last_circle_state.borrow_mut();
+                            if let Some(state) = guard.as_mut() {
+                                ring::circle::draw_circle(
+                                    cr,
+                                    bounds,
+                                    &view,
+                                    state,
+                                    help_key.as_deref(),
+                                )
+                            } else {
+                                Ok(cairo::Region::create())
+                            }
+                        }
+                    } else if draw_as_list {
+                        ring::explorer::draw_list(
+                            cr,
+                            bounds,
+                            &view,
+                            &ring::explorer::ListState {
+                                first: menu.first_visible,
+                                total: menu.entries.len(),
+                                selected: menu.selected.filter(|_| !pending),
+                                dragging_thumb: p.thumb_grab.get().is_some(),
+                            },
+                        )
+                    } else {
+                        ring::explorer::draw(
+                            cr,
+                            bounds,
+                            &view,
+                            &ring::explorer::GridState {
+                                first: menu.first_visible,
+                                total: menu.entries.len(),
+                                selected: menu.selected.filter(|_| !pending),
+                                shortcuts: p.keybinds.borrow().number_shortcuts,
+                                dragging_thumb: p.thumb_grab.get().is_some(),
+                            },
+                        )
                     }
-                    None => Ok(ring::draw(cr, &g, &view)),
+                };
+                let result = if let Some(morph) = morph_pose {
+                    (|| -> Result<cairo::Region, cairo::Error> {
+                        let region = ring::draw_island_morph_shell(cr, morph, &view)?;
+                        if morph.content_alpha > 0.004 {
+                            cr.save()?;
+                            ring::clip_island_morph_shell(cr, morph);
+                            ring::with_scratch_group(
+                                cr,
+                                morph.cx - morph.width * 0.5 - 2.0,
+                                morph.cy - morph.height * 0.5 - 2.0,
+                                morph.width + 4.0,
+                                morph.height + 4.0,
+                                morph.content_alpha,
+                                |cr| {
+                                    match bounds {
+                                        Some(b) => {
+                                            let (target_cx, target_cy) = b.center();
+                                            cr.translate(morph.cx, morph.cy);
+                                            cr.scale(morph.content_scale, morph.content_scale);
+                                            cr.translate(-target_cx, -target_cy);
+                                            let _ = draw_bounds_content(cr, b.with_shell_handled())?;
+                                        }
+                                        None => {
+                                            ring::draw_ring_content_for_morph(cr, &g, morph, &view)?;
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                            cr.restore()?;
+                        }
+                        ring::draw_island_morph_rim(cr, morph, &view)?;
+                        if bounds.is_none() {
+                            ring::draw_ring_captions_for_morph(cr, &g, morph, &view, &region)?;
+                        }
+                        Ok(region)
+                    })()
+                } else {
+                    match bounds {
+                        Some(bounds) => draw_bounds_content(cr, bounds),
+                        None => Ok(ring::draw(cr, &g, &view)),
+                    }
                 };
                 let region = result.unwrap_or_else(|err| {
                     eprintln!("ReCircles could not draw the picker: {err}");
@@ -1649,6 +4245,11 @@ impl Picker {
                         p.area.allocated_width() as f64,
                         p.area.allocated_height() as f64,
                     );
+                    if p.windowed.get() {
+                        cr.set_source_rgba(0.0, 0.0, 0.0, 0.28);
+                        cr.rectangle(0.0, 0.0, viewport.0, viewport.1);
+                        let _ = cr.fill();
+                    }
                     if let Ok(help_region) = ring::draw_help_overlay(
                         cr,
                         &g,
@@ -1659,15 +4260,27 @@ impl Picker {
                         let _ = region.union(&help_region);
                     }
                 }
-                if let Some(effect) = effect {
-                    effect.update(&region);
-                }
                 let full_surface = cairo::RectangleInt::new(
                     0,
                     0,
-                    p.area.allocated_width(),
-                    p.area.allocated_height(),
+                    p.area.allocated_width().max(0),
+                    p.area.allocated_height().max(0),
                 );
+                if let Some(effect) = effect {
+                    let _ = region.intersect_rectangle(&full_surface);
+                    let n = region.num_rectangles();
+                    let mut rects = Vec::with_capacity(n.max(0) as usize);
+                    for i in 0..n {
+                        rects.push(region.rectangle(i));
+                    }
+                    let mut prev = p.last_blur_rects.borrow_mut();
+                    if prev.as_deref() != Some(rects.as_slice()) {
+                        effect.update_rectangles(&rects);
+                        *prev = Some(rects);
+                    }
+                } else {
+                    p.last_blur_rects.borrow_mut().take();
+                }
                 if p.show_help.get() {
                     p.painted_bounds.set(Some(full_surface));
                 } else {
@@ -1685,6 +4298,9 @@ impl Picker {
         });
         let p = self.clone();
         self.area.connect_motion_notify_event(move |_, event| {
+            if p.is_closing_to_island() || p.progress_view_active() || p.foreground_task_active.get() {
+                return glib::Propagation::Stop;
+            }
             if p.slider.borrow().as_ref().is_some_and(|s| s.dragging) {
                 if let Some(bounds) = p.box_bounds() {
                     let reduced = !p.animate.get();
@@ -1692,7 +4308,7 @@ impl Picker {
                         let mut slider = p.slider.borrow_mut();
                         if let Some(s) = slider.as_mut() {
                             let (val, exact, overshoot) =
-                                bounds.slider_drag_value(event.position(), s.grab_offset_x);
+                                bounds.slider_drag_value(event.position(), s.field, s.grab_offset_x);
                             s.set_dragged(val, exact, overshoot, reduced);
                             Some((s.field, val))
                         } else {
@@ -1725,20 +4341,90 @@ impl Picker {
                 p.drag_thumb(event.position(), grab);
                 return glib::Propagation::Stop;
             }
+            if p.input_prompt.borrow().is_none()
+                && p.slider.borrow().is_none()
+                && let Some(grab) = p
+                    .circle_view
+                    .borrow()
+                    .as_ref()
+                    .and_then(|cv| cv.dragging_arc)
+            {
+                if let Some(bounds) = p.box_bounds() {
+                    if let Some(cv) = p.circle_view.borrow_mut().as_mut() {
+                        cv.drag_arc_to(bounds, event.position(), grab, true);
+                    }
+                    p.sync_circle_snapshot();
+                    p.queue_dirty();
+                }
+                return glib::Propagation::Stop;
+            }
+            if p.pending_file_drag.borrow().is_some() {
+                if !event.state().contains(gdk::ModifierType::BUTTON1_MASK) {
+                    p.pending_file_drag.replace(None);
+                } else {
+                    let pos = event.position();
+                    let start = p
+                        .pending_file_drag
+                        .borrow()
+                        .as_ref()
+                        .map(|d| d.start);
+                    if let Some(start) = start
+                        && p.area.drag_check_threshold(
+                            start.0.round() as i32,
+                            start.1.round() as i32,
+                            pos.0.round() as i32,
+                            pos.1.round() as i32,
+                        )
+                        && let Some(pending) = p.pending_file_drag.borrow_mut().take()
+                    {
+                        p.start_file_drag(pending, pos);
+                        return glib::Propagation::Stop;
+                    }
+                }
+            }
             p.hover(Some(event.position()));
             glib::Propagation::Stop
         });
         let p = self.clone();
         self.area.connect_leave_notify_event(move |_, _| {
-            p.hover(None);
+            if !p.foreground_task_active.get() {
+                p.hover(None);
+            }
             glib::Propagation::Stop
         });
         let p = self.clone();
         self.area.connect_button_press_event(move |_, event| {
+            if p.is_closing_to_island() || p.foreground_task_active.get() {
+                return glib::Propagation::Stop;
+            }
+            p.pending_file_drag.replace(None);
             if p.show_help.get() {
                 p.show_help.set(false);
                 p.painted_bounds.set(None);
                 p.queue_dirty();
+                return glib::Propagation::Stop;
+            }
+            if p.hit_bubble(event.position()) {
+                p.suppress_release_button.set(Some(event.button()));
+                match event.button() {
+                    1 => p.open_progress_view(),
+                    3 => p.cancel_file_op(),
+                    _ => {}
+                }
+                return glib::Propagation::Stop;
+            }
+            if p.progress_view_active() {
+                if event.button() == 1 {
+                    if p.windowed.get() {
+                        p.begin_window_move(event);
+                    } else {
+                        let bounds = p.painted_bounds.get().or_else(|| p.damage_rect());
+                        if bounds.is_none_or(|rect| !point_in_rect(event.position(), rect)) {
+                            p.close_progress_view();
+                            p.suppress_release_button.set(Some(event.button()));
+                        }
+                    }
+                }
                 return glib::Propagation::Stop;
             }
             if p.slider.borrow().is_some() {
@@ -1750,15 +4436,21 @@ impl Picker {
                         let update = {
                             let mut slider = p.slider.borrow_mut();
                             if let Some(s) = slider.as_mut() {
-                                let grab_offset =
-                                    bounds.slider_grab_offset(event.position(), s.visual_value);
+                                let grab_offset = bounds.slider_grab_offset(
+                                    event.position(),
+                                    s.field,
+                                    s.visual_value,
+                                );
                                 s.dragging = true;
                                 s.hovered = true;
                                 s.grab_offset_x = grab_offset;
                                 s.selected_button = None;
                                 s.pressed_button = None;
-                                let (val, exact, overshoot) =
-                                    bounds.slider_drag_value(event.position(), grab_offset);
+                                let (val, exact, overshoot) = bounds.slider_drag_value(
+                                    event.position(),
+                                    s.field,
+                                    grab_offset,
+                                );
                                 s.set_dragged(val, exact, overshoot, reduced);
                                 Some((s.field, val))
                             } else {
@@ -1773,6 +4465,10 @@ impl Picker {
                         return glib::Propagation::Stop;
                     }
                     let hit_btn = bounds.hit_input_button(event.position());
+                    if hit_btn.is_none() && p.windowed.get() {
+                        p.begin_window_move(event);
+                        return glib::Propagation::Stop;
+                    }
                     if let Some(s) = p.slider.borrow_mut().as_mut() {
                         s.selected_button = hit_btn;
                         s.pressed_button = hit_btn;
@@ -1824,6 +4520,13 @@ impl Picker {
                     let hit_btn = p
                         .box_bounds()
                         .and_then(|b| b.hit_input_button(event.position()));
+                    if hit_btn.is_none()
+                        && p.windowed.get()
+                        && event.position().1 <= 46.0 * p.active_ui_scale()
+                    {
+                        p.begin_window_move(event);
+                        return glib::Propagation::Stop;
+                    }
                     let mut prompt = p.input_prompt.borrow_mut();
                     if let Some(pr) = prompt.as_mut() {
                         pr.selected_button = hit_btn;
@@ -1832,6 +4535,56 @@ impl Picker {
                     drop(prompt);
                     p.input.grab_focus();
                     p.refresh();
+                }
+                return glib::Propagation::Stop;
+            }
+            if p.circle_view.borrow().is_some() {
+                if let Some(bounds) = p.box_bounds() {
+                    if event.button() == 1 {
+                        let grab = p
+                            .circle_view
+                            .borrow()
+                            .as_ref()
+                            .and_then(|cv| cv.grab_arc_scrollbar(bounds, event.position()));
+                        if let Some(grab) = grab {
+                            if let Some(cv) = p.circle_view.borrow_mut().as_mut() {
+                                cv.dragging_arc = Some(grab);
+                                cv.drag_arc_to(bounds, event.position(), grab, true);
+                            }
+                            p.hover_position.set(None);
+                            p.sync_circle_snapshot();
+                            p.queue_dirty();
+                            return glib::Propagation::Stop;
+                        }
+                    }
+                    if matches!(event.button(), 1 | 3) {
+                        let reduced = !p.animate.get();
+                        let mut hit_btn = None;
+                        if let Some(cv) = p.circle_view.borrow_mut().as_mut() {
+                            hit_btn = cv.hit_button(bounds, event.position());
+                            cv.set_selected_button(hit_btn, reduced);
+                            cv.pressed_button = hit_btn;
+                        }
+                        let hit_help = event.button() == 1
+                            && hit_btn.is_none()
+                            && {
+                                let help_key = p.config.borrow().keybinds.help_key_label();
+                                p.circle_view.borrow().as_ref().is_some_and(|cv| {
+                                    ring::circle::hit_help_hint(
+                                        bounds,
+                                        cv,
+                                        event.position(),
+                                        help_key.as_deref(),
+                                    )
+                                })
+                            };
+                        if event.button() == 1 && hit_btn.is_none() && !hit_help && p.windowed.get() {
+                            p.begin_window_move(event);
+                            return glib::Propagation::Stop;
+                        }
+                        p.sync_circle_snapshot();
+                        p.refresh();
+                    }
                 }
                 return glib::Propagation::Stop;
             }
@@ -1854,7 +4607,47 @@ impl Picker {
                 }
             }
             if matches!(event.button(), 1 | 3) {
+                if let Some(drive_idx) = p.hit_drive(event.position()) {
+                    p.hovered_drive.set(Some(drive_idx));
+                    p.pressed_drive.set(Some((drive_idx, event.button())));
+                    let mut m = p.menu.borrow_mut();
+                    m.selected = None;
+                    m.pressed = None;
+                    drop(m);
+                    p.refresh();
+                    return glib::Propagation::Stop;
+                }
+                p.pressed_drive.set(None);
                 let hit = p.hit(event.position());
+                if event.button() == 1 && hit.is_none() && p.windowed.get() {
+                    p.begin_window_move(event);
+                    return glib::Propagation::Stop;
+                }
+                if event.button() == 1
+                    && let Some(i) = hit
+                    && p.file_prompt.borrow().is_none()
+                {
+                    let drag_info = {
+                        let menu = p.menu.borrow();
+                        if menu.mode == Mode::Files
+                            && let Some(Target::File(entry)) = menu.visible().get(i)
+                        {
+                            let paths = drag_paths_for_file(&p.file_selection.borrow(), &entry.path);
+                            Some((paths, entry.label(), Target::File(entry.clone()).icon()))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((paths, label, icon)) = drag_info {
+                        p.pending_file_drag.replace(Some(PendingFileDrag {
+                            start: event.position(),
+                            paths,
+                            label,
+                            icon,
+                            press_event: (**event).clone(),
+                        }));
+                    }
+                }
                 let mut m = p.menu.borrow_mut();
                 m.selected = hit;
                 m.pressed = hit.map(|i| (i, event.button()));
@@ -1865,6 +4658,26 @@ impl Picker {
         });
         let p = self.clone();
         self.area.connect_button_release_event(move |_, event| {
+            if p.is_closing_to_island() {
+                return glib::Propagation::Stop;
+            }
+            if p.foreground_task_active.get() {
+                if event.button() == 1 && p.dismiss_at(event.position()) {
+                    p.request_close();
+                }
+                return glib::Propagation::Stop;
+            }
+            p.pending_file_drag.replace(None);
+            if p.active_file_drag.borrow().is_some() {
+                return glib::Propagation::Stop;
+            }
+            if p.suppress_release_button.get() == Some(event.button()) {
+                p.suppress_release_button.set(None);
+                return glib::Propagation::Stop;
+            }
+            if p.progress_view_active() {
+                return glib::Propagation::Stop;
+            }
             if p.slider.borrow().is_some() {
                 let was_dragging = p.slider.borrow().as_ref().is_some_and(|s| s.dragging);
                 if was_dragging {
@@ -1900,8 +4713,12 @@ impl Picker {
                             p.refresh();
                         }
                     } else if p.dismiss_at(event.position()) {
-                        p.cancel_slider();
-                        gtk::main_quit();
+                        if p.has_active_island_morph_session() {
+                            p.request_close();
+                        } else {
+                            p.cancel_slider();
+                            gtk::main_quit();
+                        }
                     }
                 }
                 return glib::Propagation::Stop;
@@ -1932,14 +4749,79 @@ impl Picker {
                             p.refresh();
                         }
                     } else if p.dismiss_at(event.position()) {
-                        p.cancel_input_prompt();
-                        gtk::main_quit();
+                        if p.has_active_island_morph_session() {
+                            p.request_close();
+                        } else {
+                            p.cancel_input_prompt();
+                            gtk::main_quit();
+                        }
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
+            if p.circle_view.borrow().is_some() {
+                let was_arc = p
+                    .circle_view
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(|cv| cv.dragging_arc.take())
+                    .is_some();
+                if was_arc {
+                    p.sync_circle_snapshot();
+                    p.queue_dirty();
+                    return glib::Propagation::Stop;
+                }
+                if matches!(event.button(), 1 | 3) {
+                    let hit_btn = p.box_bounds().and_then(|b| {
+                        p.circle_view
+                            .borrow()
+                            .as_ref()
+                            .and_then(|cv| cv.hit_button(b, event.position()))
+                    });
+                    let pressed_btn = p
+                        .circle_view
+                        .borrow_mut()
+                        .as_mut()
+                        .and_then(|cv| cv.pressed_button.take());
+                    p.sync_circle_snapshot();
+                    if let Some(btn) = pressed_btn {
+                        if hit_btn == Some(btn) {
+                            p.activate_circle_button(btn, event.button() == 3);
+                        } else {
+                            p.refresh();
+                        }
+                    } else if event.button() == 1
+                        && p.box_bounds().is_some_and(|b| {
+                            let help_key = p.config.borrow().keybinds.help_key_label();
+                            p.circle_view.borrow().as_ref().is_some_and(|cv| {
+                                ring::circle::hit_help_hint(
+                                    b,
+                                    cv,
+                                    event.position(),
+                                    help_key.as_deref(),
+                                )
+                            })
+                        })
+                    {
+                        p.show_help.set(true);
+                        p.painted_bounds.set(None);
+                        p.queue_dirty();
+                    } else if event.button() == 1 && p.dismiss_at(event.position()) {
+                        p.request_close();
                     }
                 }
                 return glib::Propagation::Stop;
             }
             if event.button() == 1 && p.thumb_grab.take().is_some() {
                 p.queue_dirty();
+                return glib::Propagation::Stop;
+            }
+            if let Some((drive_idx, btn)) = p.pressed_drive.take() {
+                let hit_drive = p.hit_drive(event.position());
+                p.refresh();
+                if btn == event.button() && hit_drive == Some(drive_idx) {
+                    p.activate_drive(drive_idx, btn == 3);
+                }
                 return glib::Propagation::Stop;
             }
             let hit = p.hit(event.position());
@@ -1955,12 +4837,15 @@ impl Picker {
                 && event.button() == 1
                 && p.dismiss_at(event.position())
             {
-                gtk::main_quit();
+                p.request_close();
             }
             glib::Propagation::Stop
         });
         let p = self.clone();
         self.area.connect_scroll_event(move |_, event| {
+            if p.is_closing_to_island() || p.progress_view_active() || p.foreground_task_active.get() {
+                return glib::Propagation::Stop;
+            }
             if p.slider.borrow().is_some() {
                 let dir: i16 = match event.direction() {
                     gdk::ScrollDirection::Up | gdk::ScrollDirection::Right => 1,
@@ -1979,15 +4864,11 @@ impl Picker {
                 };
                 if dir != 0 {
                     let reduced = !p.animate.get();
-                    let delta = if event.state().contains(gdk::ModifierType::SHIFT_MASK) {
-                        dir * 10
-                    } else {
-                        dir * 5
-                    };
+                    let shift = event.state().contains(gdk::ModifierType::SHIFT_MASK);
                     let update = {
                         let mut slider = p.slider.borrow_mut();
                         if let Some(s) = slider.as_mut()
-                            && s.step_by(delta, reduced)
+                            && s.step_by(dir * s.field.step_scroll(shift), reduced)
                         {
                             Some((s.field, s.value))
                         } else {
@@ -2034,6 +4915,31 @@ impl Picker {
                 }
                 return glib::Propagation::Stop;
             }
+            if p.circle_view.borrow().is_some() {
+                let delta_px = match event.direction() {
+                    gdk::ScrollDirection::Up => -56.0,
+                    gdk::ScrollDirection::Down => 56.0,
+                    gdk::ScrollDirection::Smooth => {
+                        let (_, dy) = event.delta();
+                        dy * 42.0
+                    }
+                    _ => 0.0,
+                };
+                if delta_px.abs() > 0.1 {
+                    let reduced = !p.animate.get();
+                    let changed = p
+                        .circle_view
+                        .borrow_mut()
+                        .as_mut()
+                        .is_some_and(|cv| cv.scroll_by(delta_px, reduced));
+                    if changed {
+                        p.hover_position.set(Some(event.position()));
+                        p.sync_circle_snapshot();
+                        p.redraw(!reduced);
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
             let step = match event.direction() {
                 gdk::ScrollDirection::Up | gdk::ScrollDirection::Left => {
                     p.scroll.borrow_mut().reset();
@@ -2062,7 +4968,8 @@ impl Picker {
                     let first = before.saturating_add_signed(step);
                     menu.scroll_list_to(first);
                 } else if menu.uses_box() {
-                    let first = before.saturating_add_signed(step * menu::GRID_COLUMNS as isize);
+                    let cols = menu.grid_cols() as isize;
+                    let first = before.saturating_add_signed(step * cols);
                     menu.scroll_box_to(first);
                 } else {
                     menu.turn_page(step);
@@ -2081,17 +4988,112 @@ impl Picker {
             glib::Propagation::Stop
         });
         let p = self.clone();
-        self.window
-            .connect_key_press_event(move |_, event| p.key(event));
+        self.area.connect_drag_data_get(move |_, context, data, info, _| {
+            let mut guard = p.active_file_drag.borrow_mut();
+            let Some(drag) = guard.as_mut() else {
+                return;
+            };
+            drag.delivered = true;
+            let uris = paths_to_file_uris(&drag.paths);
+            match info {
+                DND_TARGET_URI_LIST => {
+                    let refs: Vec<&str> = uris.iter().map(String::as_str).collect();
+                    data.set_uris(&refs);
+                }
+                DND_TARGET_GNOME_COPIED => {
+                    let payload = gnome_copied_files_payload(
+                        &uris,
+                        context.selected_action() == gdk::DragAction::MOVE,
+                    );
+                    data.set(&data.target(), 8, payload.as_bytes());
+                }
+                DND_TARGET_TEXT => {
+                    let text = plain_text_paths_payload(&drag.paths);
+                    data.set_text(&text);
+                }
+                _ => {
+                    let refs: Vec<&str> = uris.iter().map(String::as_str).collect();
+                    data.set_uris(&refs);
+                }
+            }
+        });
+        let p = self.clone();
+        self.area.connect_drag_failed(move |_, _, _| {
+            if let Some(drag) = p.active_file_drag.borrow_mut().as_mut() {
+                drag.failed = true;
+            }
+            glib::Propagation::Stop
+        });
+        let p = self.clone();
+        self.area.connect_drag_end(move |_, context| {
+            let Some(drag) = p.active_file_drag.borrow_mut().take() else {
+                return;
+            };
+            let succeeded =
+                !drag.failed && (drag.delivered || !context.selected_action().is_empty());
+            if drag.hid_overlay && !p.windowed.get() {
+                if succeeded {
+                    p.request_close();
+                    return;
+                }
+                p.drag_overlay_hidden.set(false);
+                let win = p.current_window();
+                win.input_shape_combine_region(None);
+                if let Some(gdk_win) = win.window() {
+                    let full = cairo::Region::create_rectangle(&cairo::RectangleInt::new(
+                        0,
+                        0,
+                        win.allocated_width().max(1),
+                        win.allocated_height().max(1),
+                    ));
+                    gdk_win.input_shape_combine_region(&full, 0, 0);
+                }
+                win.set_keyboard_mode(KeyboardMode::Exclusive);
+                p.input.grab_focus();
+                p.painted_bounds.set(None);
+                p.refresh();
+                return;
+            }
+            if p.windowed.get() {
+                if succeeded {
+                    let count = drag.paths.len();
+                    let notice = if count == 1 {
+                        format!("Dragged \"{}\"", drag.label)
+                    } else {
+                        format!("Dragged {count} items")
+                    };
+                    if p.menu.borrow().mode == Mode::Files {
+                        p.pending_file_notice.replace(Some(notice));
+                        p.filter();
+                    } else {
+                        p.show_notice(notice);
+                    }
+                } else {
+                    p.refresh();
+                }
+                p.input.grab_focus();
+            }
+        });
         let p = self.clone();
         self.input.connect_changed(move |entry| {
             let text = entry.text();
             let programmatic = p.programmatic_input.replace(false);
+            if p.progress_view_active()
+                || p.file_prompt.borrow().is_some()
+                || p.notification_prompt.borrow().is_some()
+                || p.clipboard_prompt.borrow().is_some()
+                || (p.input_prompt.borrow().is_none() && p.circle_view.borrow().is_some())
+            {
+                return;
+            }
             if p.input_prompt.borrow().is_some() {
                 let mut prompt = p.input_prompt.borrow_mut();
                 if let Some(pr) = prompt.as_mut() {
                     if pr.text == text.as_str() {
                         return;
+                    }
+                    if pr.password {
+                        wipe_string(&mut pr.text);
                     }
                     pr.text = text.into();
                     pr.error = None;
@@ -2147,23 +5149,108 @@ impl Picker {
             p.composing.set(!text.is_empty());
             p.refresh();
         });
-        self.window.connect_delete_event(|_, _| {
-            gtk::main_quit();
-            glib::Propagation::Stop
+
+        let weak_init = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(p) = weak_init.upgrade() else {
+                return;
+            };
+            let weak_hist = Rc::downgrade(&p);
+            let weak_run = Rc::downgrade(&p);
+            let watcher = notifications::JanodiWatcher::connect(
+                move |_| {
+                    if let Some(p) = weak_hist.upgrade()
+                        && p.menu.borrow().mode == Mode::Notifications
+                        && p.notification_prompt.borrow().is_none()
+                    {
+                        p.schedule_notifications_reload();
+                    }
+                },
+                move |running| {
+                    if let Some(p) = weak_run.upgrade()
+                        && p.janodi_running.replace(running) != running
+                    {
+                        let mode = p.menu.borrow().mode;
+                        if mode == Mode::Home {
+                            let targets = p.store.home_targets(&p.config.borrow(), running);
+                            p.menu.borrow_mut().results(targets);
+                            p.refresh();
+                        } else if mode == Mode::Notifications {
+                            if running {
+                                p.provider_error.take();
+                                p.reload_notifications();
+                            } else {
+                                p.notification_items.replace(None);
+                                p.notification_selection.borrow_mut().clear();
+                                p.notification_prompt.replace(None);
+                                p.open_notification.replace(None);
+                                p.circle_view.replace(None);
+                                p.circle_level_key.replace(None);
+                                p.provider_failed("JANODI is not running".to_owned());
+                            }
+                        }
+                    }
+                },
+            );
+            p.janodi_watcher.replace(watcher);
+            if !(p.start.is_none()
+                || matches!(p.start, Some(StartTarget::Builtin(Mode::Notifications))))
+            {
+                let weak_chk = Rc::downgrade(&p);
+                glib::MainContext::default().spawn_local(async move {
+                    if let Ok(running) =
+                        gio::spawn_blocking(notifications::is_janodi_running).await
+                        && let Some(p) = weak_chk.upgrade()
+                        && p.janodi_running.replace(running) != running
+                        && p.menu.borrow().mode == Mode::Home
+                    {
+                        let targets = p.store.home_targets(&p.config.borrow(), running);
+                        p.menu.borrow_mut().results(targets);
+                        p.refresh();
+                    }
+                });
+            }
         });
     }
 
     fn key(self: &Rc<Self>, event: &gdk::EventKey) -> glib::Propagation {
         use gdk::ModifierType as Mod;
+        if self.is_closing_to_island() || self.foreground_task_active.get() {
+            return glib::Propagation::Stop;
+        }
         self.hover_position.set(None);
         if let Some(field) = self.key_capture.get() {
             return self.handle_key_capture(field, event);
+        }
+        if self.progress_view_active() {
+            let kb = self.keybinds.borrow().clone();
+            if kb.back.matches(event) || event.keyval() == key::Escape {
+                self.close_progress_view();
+            }
+            return glib::Propagation::Stop;
+        }
+        if !self.windowed.get()
+            && !self.composing.get()
+            && self.keybinds.borrow().float_window.matches(event)
+        {
+            self.enter_windowed_mode();
+            return glib::Propagation::Stop;
         }
         if self.slider.borrow().is_some() {
             return self.key_in_slider(event);
         }
         if self.input_prompt.borrow().is_some() {
             return self.key_in_input_prompt(event);
+        }
+        if self.file_prompt.borrow().is_some() {
+            return self.key_in_file_prompt(event);
+        }
+        if self.notification_prompt.borrow().is_some() {
+            return self.key_in_notification_prompt(event);
+        }
+        if self.clipboard_prompt.borrow().is_some() {
+            let cancel = |p: &Rc<Self>| p.finish_clipboard_prompt(false);
+            return self.key_in_prompt_menu(event, cancel, cancel);
         }
         let pressed = event.keyval();
         let state = event.state();
@@ -2189,6 +5276,9 @@ impl Picker {
             self.painted_bounds.set(None);
             self.queue_dirty();
             return glib::Propagation::Stop;
+        }
+        if self.circle_view.borrow().is_some() {
+            return self.key_in_circle(event);
         }
         // Ctrl+BackSpace deletes the last word/path segment backward in search
         if pressed == key::BackSpace
@@ -2303,13 +5393,17 @@ impl Picker {
         }
         if kb.home.matches(event) {
             if mode == Mode::Home || self.standalone {
-                gtk::main_quit();
+                if !self.windowed.get() {
+                    self.request_close();
+                }
             } else {
                 self.enter(Mode::Home);
             }
         } else if kb.back.matches(event) {
             if mode == Mode::Home {
-                gtk::main_quit();
+                if !self.windowed.get() {
+                    self.request_close();
+                }
             } else {
                 self.step_back(mode, &query);
             }
@@ -2322,7 +5416,11 @@ impl Picker {
             self.activate(i, true);
         } else if kb.activate.matches(event) {
             let i = self.menu.borrow().selected.unwrap_or(0);
-            self.activate(i, false);
+            if self.pick_files && !self.file_selection.borrow().paths.is_empty() {
+                self.finish_file_choice(&self.file_selection.borrow().paths);
+            } else {
+                self.activate(i, false);
+            }
         } else if kb.page_previous.matches(event) {
             if !self.file_search_pending(mode) {
                 self.menu.borrow_mut().turn_page(-1);
@@ -2332,9 +5430,94 @@ impl Picker {
                 self.menu.borrow_mut().turn_page(1);
             }
         } else if kb.previous.matches(event) {
+            self.hovered_drive.set(None);
             self.menu.borrow_mut().step(-1);
         } else if kb.next.matches(event) {
+            self.hovered_drive.set(None);
             self.menu.borrow_mut().step(1);
+        } else if mode == Mode::Files && kb.file_copy_path.matches(event) {
+            self.copy_current_folder_path(&query);
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Files && kb.file_paste_path.matches(event) {
+            self.handle_file_paste_path(query);
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Files && kb.file_copy.matches(event) {
+            if !self.file_search_pending(mode) {
+                self.handle_file_stage(Some(FileMark::Copy));
+            }
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Files && kb.file_cut.matches(event) {
+            if !self.file_search_pending(mode) {
+                self.handle_file_stage(Some(FileMark::Cut));
+            }
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Files && kb.file_paste.matches(event) {
+            if !self.file_search_pending(mode) {
+                self.handle_file_paste(&query);
+            }
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Files && kb.file_select.matches(event) {
+            if !self.file_search_pending(mode) {
+                self.handle_file_stage(None);
+            }
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Files && kb.file_select_all.matches(event) {
+            if !self.file_search_pending(mode) {
+                self.handle_file_select_all(&query);
+            }
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Files && kb.file_clear_selection.matches(event) {
+            self.handle_file_clear_selection();
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Files && kb.file_mark_delete.matches(event) {
+            if !self.file_search_pending(mode) {
+                self.handle_file_stage(Some(FileMark::Delete));
+            }
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Files && kb.file_delete.matches(event) {
+            if !self.file_search_pending(mode) {
+                self.handle_file_delete(&query);
+            }
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Files && kb.file_new.matches(event) {
+            if !self.file_search_pending(mode) {
+                self.handle_file_new(&query);
+            }
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Notifications && kb.file_select_all.matches(event) {
+            self.handle_notification_select_all();
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Notifications && kb.file_clear_selection.matches(event) {
+            self.handle_notification_clear_selection();
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Notifications
+            && (kb.file_mark_delete.matches(event) || kb.file_select.matches(event))
+        {
+            self.handle_notification_mark_delete();
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Notifications && kb.file_delete.matches(event) {
+            self.handle_notification_delete(&query);
+            return glib::Propagation::Stop;
+        } else if mode == Mode::Clipboard && self.handle_clipboard_shortcut(event, &kb) {
+            return glib::Propagation::Stop;
+        } else if (mode == Mode::Files || mode == Mode::Apps) && kb.rename.matches(event) {
+            if mode == Mode::Files {
+                if !self.file_search_pending(mode) {
+                    self.handle_rename_file();
+                }
+            } else {
+                self.handle_rename_app();
+            }
+            return glib::Propagation::Stop;
+        } else if (mode == Mode::Files || mode == Mode::Apps) && kb.favorite.matches(event) {
+            if mode == Mode::Files {
+                if !self.file_search_pending(mode) {
+                    self.handle_toggle_favorite_file();
+                }
+            } else {
+                self.handle_toggle_favorite_app();
+            }
+            return glib::Propagation::Stop;
         } else if kb.clear_query.matches(event) {
             if !query.is_empty() {
                 self.push_back(&query);
@@ -2349,6 +5532,217 @@ impl Picker {
         glib::Propagation::Stop
     }
 
+    fn key_in_circle(self: &Rc<Self>, event: &gdk::EventKey) -> glib::Propagation {
+        let kb = self.keybinds.borrow().clone();
+        let pressed = event.keyval();
+        let state = event.state();
+        let reduced = !self.animate.get();
+
+        if kb.home.matches(event) {
+            if self.standalone && self.has_active_island_morph_session() {
+                self.request_close();
+                return glib::Propagation::Stop;
+            }
+            self.open_notification.replace(None);
+            self.circle_view.replace(None);
+            self.circle_level_key.replace(None);
+            if self.standalone {
+                if !self.windowed.get() {
+                    gtk::main_quit();
+                }
+            } else {
+                self.enter(Mode::Home);
+            }
+            return glib::Propagation::Stop;
+        }
+        if kb.back.matches(event) || pressed == key::Escape {
+            if self.menu.borrow().mode == Mode::Notifications
+                && self.open_notification.borrow_mut().take().is_some()
+            {
+                self.circle_view.replace(None);
+                self.circle_level_key.replace(None);
+                self.hover_position.set(None);
+                self.scroll.borrow_mut().reset();
+                self.filter();
+                return glib::Propagation::Stop;
+            }
+            self.step_back(Mode::Custom, "");
+            return glib::Propagation::Stop;
+        }
+        if kb.secondary_activate.matches(event) {
+            let selected = self
+                .circle_view
+                .borrow()
+                .as_ref()
+                .and_then(|cv| cv.selected_button);
+            if let Some(idx) = selected {
+                self.activate_circle_button(idx, true);
+            }
+            return glib::Propagation::Stop;
+        }
+        if kb.activate.matches(event)
+            || matches!(pressed, key::Return | key::KP_Enter | key::space)
+        {
+            let selected = self
+                .circle_view
+                .borrow()
+                .as_ref()
+                .and_then(|cv| cv.selected_button);
+            if let Some(idx) = selected {
+                self.activate_circle_button(idx, false);
+            }
+            return glib::Propagation::Stop;
+        }
+        if matches!(pressed, key::Tab | key::Right | key::KP_Right)
+            && !state.contains(gdk::ModifierType::SHIFT_MASK)
+        {
+            let changed = self
+                .circle_view
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|cv| cv.cycle_button(1, reduced));
+            if changed {
+                self.sync_circle_snapshot();
+                self.redraw(!reduced);
+            }
+            return glib::Propagation::Stop;
+        }
+        if pressed == key::ISO_Left_Tab
+            || matches!(pressed, key::Left | key::KP_Left)
+            || (pressed == key::Tab && state.contains(gdk::ModifierType::SHIFT_MASK))
+        {
+            let changed = self
+                .circle_view
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|cv| cv.cycle_button(-1, reduced));
+            if changed {
+                self.sync_circle_snapshot();
+                self.redraw(!reduced);
+            }
+            return glib::Propagation::Stop;
+        }
+        if matches!(pressed, key::Up | key::KP_Up) {
+            let changed = self
+                .circle_view
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|cv| cv.scroll_by(-48.0, reduced));
+            if changed {
+                self.sync_circle_snapshot();
+                self.redraw(!reduced);
+            }
+            return glib::Propagation::Stop;
+        }
+        if matches!(pressed, key::Down | key::KP_Down) {
+            let changed = self
+                .circle_view
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|cv| cv.scroll_by(48.0, reduced));
+            if changed {
+                self.sync_circle_snapshot();
+                self.redraw(!reduced);
+            }
+            return glib::Propagation::Stop;
+        }
+        if kb.page_previous.matches(event) || matches!(pressed, key::Page_Up | key::KP_Page_Up) {
+            let changed = self
+                .circle_view
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|cv| {
+                    let step = (cv.viewport_h * 0.82).max(80.0);
+                    cv.scroll_by(-step, reduced)
+                });
+            if changed {
+                self.sync_circle_snapshot();
+                self.redraw(!reduced);
+            }
+            return glib::Propagation::Stop;
+        }
+        if kb.page_next.matches(event) || matches!(pressed, key::Page_Down | key::KP_Page_Down) {
+            let changed = self
+                .circle_view
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|cv| {
+                    let step = (cv.viewport_h * 0.82).max(80.0);
+                    cv.scroll_by(step, reduced)
+                });
+            if changed {
+                self.sync_circle_snapshot();
+                self.redraw(!reduced);
+            }
+            return glib::Propagation::Stop;
+        }
+        if matches!(pressed, key::Home | key::KP_Home) {
+            let changed = self
+                .circle_view
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|cv| cv.scroll_to(0.0, reduced));
+            if changed {
+                self.sync_circle_snapshot();
+                self.redraw(!reduced);
+            }
+            return glib::Propagation::Stop;
+        }
+        if matches!(pressed, key::End | key::KP_End) {
+            let changed = self
+                .circle_view
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|cv| cv.scroll_to(cv.max_scroll, reduced));
+            if changed {
+                self.sync_circle_snapshot();
+                self.redraw(!reduced);
+            }
+            return glib::Propagation::Stop;
+        }
+        if kb.number_shortcuts
+            && !state.contains(gdk::ModifierType::CONTROL_MASK)
+            && !state.contains(gdk::ModifierType::MOD1_MASK)
+            && !state.contains(gdk::ModifierType::SUPER_MASK)
+            && let Some(ch) = pressed.to_unicode()
+            && let Some(digit) = ch.to_digit(10)
+            && (1..=9).contains(&digit)
+        {
+            let idx = (digit - 1) as usize;
+            let exists = self
+                .circle_view
+                .borrow()
+                .as_ref()
+                .is_some_and(|cv| idx < cv.buttons.len());
+            if exists {
+                self.activate_circle_button(idx, false);
+            }
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Stop
+    }
+
+    fn activate_circle_button(self: &Rc<Self>, idx: usize, secondary: bool) {
+        if self.custom_loading.get() {
+            return;
+        }
+        let target = self
+            .circle_view
+            .borrow()
+            .as_ref()
+            .and_then(|cv| cv.buttons.get(idx))
+            .and_then(|btn| {
+                btn.action(secondary)
+                    .cloned()
+                    .map(|act| (btn.label.clone(), act))
+            });
+        if let Some((label, action)) = target {
+            self.dispatch_custom_action(&label, &action);
+        } else {
+            self.refresh();
+        }
+    }
+
     fn key_in_slider(self: &Rc<Self>, event: &gdk::EventKey) -> glib::Propagation {
         use gdk::ModifierType as Mod;
         let pressed = event.keyval();
@@ -2358,11 +5752,17 @@ impl Picker {
         let ctrl_or_alt = state.contains(Mod::CONTROL_MASK) || state.contains(Mod::MOD1_MASK);
 
         if kb.home.matches(event) {
-            self.cancel_slider();
-            if self.standalone {
-                gtk::main_quit();
+            if self.standalone && self.has_active_island_morph_session() {
+                self.request_close();
             } else {
-                self.enter(Mode::Home);
+                self.cancel_slider();
+                if self.standalone {
+                    if !self.windowed.get() {
+                        gtk::main_quit();
+                    }
+                } else {
+                    self.enter(Mode::Home);
+                }
             }
             return glib::Propagation::Stop;
         }
@@ -2428,26 +5828,22 @@ impl Picker {
         let update = {
             let mut slider = self.slider.borrow_mut();
             if let Some(s) = slider.as_mut() {
+                let small = s.field.step_small();
+                let large = s.field.step_large();
+                let min_val = s.field.min();
+                let max_val = s.field.max();
                 let changed = match pressed {
-                    key::Left | key::KP_Left => s.step_by(if shift { -10 } else { -1 }, reduced),
-                    key::Right | key::KP_Right => s.step_by(if shift { 10 } else { 1 }, reduced),
-                    key::Page_Down | key::KP_Page_Down => s.step_by(-10, reduced),
-                    key::Page_Up | key::KP_Page_Up => s.step_by(10, reduced),
-                    key::Home | key::KP_Home => {
-                        if s.value != 0 {
-                            s.set_stepped(0, reduced);
-                            true
-                        } else {
-                            false
-                        }
+                    key::Left | key::KP_Left => s.step_by(if shift { -large } else { -small }, reduced),
+                    key::Right | key::KP_Right => s.step_by(if shift { large } else { small }, reduced),
+                    key::Page_Down | key::KP_Page_Down => s.step_by(-large, reduced),
+                    key::Page_Up | key::KP_Page_Up => s.step_by(large, reduced),
+                    key::Home | key::KP_Home if s.value != min_val => {
+                        s.set_stepped(min_val, reduced);
+                        true
                     }
-                    key::End | key::KP_End => {
-                        if s.value != 100 {
-                            s.set_stepped(100, reduced);
-                            true
-                        } else {
-                            false
-                        }
+                    key::End | key::KP_End if s.value != max_val => {
+                        s.set_stepped(max_val, reduced);
+                        true
                     }
                     _ => false,
                 };
@@ -2490,11 +5886,17 @@ impl Picker {
             }
         }
         if kb.home.matches(event) {
-            self.cancel_input_prompt();
-            if self.standalone {
-                gtk::main_quit();
+            if self.standalone && self.has_active_island_morph_session() {
+                self.request_close();
             } else {
-                self.enter(Mode::Home);
+                self.cancel_input_prompt();
+                if self.standalone {
+                    if !self.windowed.get() {
+                        gtk::main_quit();
+                    }
+                } else {
+                    self.enter(Mode::Home);
+                }
             }
             return glib::Propagation::Stop;
         }
@@ -2568,16 +5970,27 @@ impl Picker {
         glib::Propagation::Proceed
     }
 
+    fn discard_input_prompt(&self) {
+        // Release the RefCell borrow before changing the GTK entry. Its changed
+        // signal can synchronously read the prompt again.
+        let Some(prev) = self.input_prompt.borrow_mut().take() else {
+            return;
+        };
+        let (_, callback, was_password) = prev.finish_and_clear_sensitive();
+        if was_password {
+            self.clear_sensitive_entry();
+        }
+        if let InputCallback::BluetoothPin { reply } = callback {
+            let _ = reply.send(None);
+        }
+    }
+
     fn open_input_prompt(
         self: &Rc<Self>,
         cfg: config::InputPromptConfig,
         callback: InputCallback,
     ) {
-        if let Some(prev) = self.input_prompt.borrow_mut().take()
-            && let InputCallback::BluetoothPin { reply } = prev.callback
-        {
-            let _ = reply.send(None);
-        }
+        self.discard_input_prompt();
         let saved_query = {
             let mut menu = self.menu.borrow_mut();
             menu.selected = None;
@@ -2598,6 +6011,7 @@ impl Picker {
         if let Some(a) = self.input.accessible() {
             a.set_name(&title);
         }
+        self.set_input_password_mode(cfg.password);
         self.input_prompt.replace(Some(ActiveInputPrompt {
             title,
             placeholder,
@@ -2684,12 +6098,16 @@ impl Picker {
         let Some(active) = self.input_prompt.borrow_mut().take() else {
             return;
         };
+        let (saved_query, callback, was_password) = active.finish_and_clear_sensitive();
         if let Some(a) = self.input.accessible() {
             a.set_name("Search ReCircles");
         }
-        self.menu.borrow_mut().query = active.saved_query.clone();
-        self.set_input(&active.saved_query);
-        match active.callback {
+        if was_password {
+            self.clear_sensitive_entry();
+        }
+        self.menu.borrow_mut().query = saved_query.clone();
+        self.set_input(&saved_query);
+        match callback {
             InputCallback::BluetoothPin { reply } => {
                 let _ = reply.send(None);
                 self.refresh();
@@ -2751,30 +6169,51 @@ impl Picker {
                         }
                     }
                 }
+            } else if let InputCallback::RenameFile { ref path } = pr.callback {
+                match file_ops::validate_rename_name(path, &value) {
+                    Ok(_) => {
+                        pr.error = None;
+                        Ok(Some(value))
+                    }
+                    Err(err) => {
+                        pr.error = Some(err);
+                        Err(())
+                    }
+                }
+            } else if let InputCallback::CreateFileEntry { ref dir } = pr.callback {
+                match file_ops::validate_new_entry_name(dir, &value) {
+                    Ok(_) => {
+                        pr.error = None;
+                        Ok(Some(value))
+                    }
+                    Err(err) => {
+                        pr.error = Some(err);
+                        Err(())
+                    }
+                }
+            } else if matches!(pr.callback, InputCallback::RenameApp { .. })
+                && value.contains(['\n', '\r', '\0'])
+            {
+                pr.error = Some("App name cannot contain line breaks.".into());
+                Err(())
             } else if matches!(pr.callback, InputCallback::WifiHiddenSsid) {
-                let ssid = value.clone();
-                pr.title = format!("{ssid} Password");
-                pr.text.clear();
-                pr.error = None;
-                pr.password = true;
-                pr.allow_empty = true;
-                pr.selected_button = None;
-                pr.pressed_button = None;
-                pr.callback = InputCallback::WifiHiddenPassword { ssid };
+                pr.transition_to_hidden_password(value);
                 Ok(None)
             } else {
                 pr.error = None;
                 Ok(Some(value))
             }
         };
-        let value = match check {
+        let mut value = match check {
             Err(()) => {
                 self.sync_input_snapshot();
                 self.queue_dirty();
                 return;
             }
             Ok(None) => {
+                self.set_input_password_mode(true);
                 self.set_input("");
+                self.sync_input_snapshot();
                 self.refresh();
                 return;
             }
@@ -2784,22 +6223,26 @@ impl Picker {
         self.color_drag.set(None);
         self.sync_input_snapshot();
         let Some(active) = self.input_prompt.borrow_mut().take() else {
+            wipe_string(&mut value);
             return;
         };
+        let (saved_query, callback, was_password) = active.finish_and_clear_sensitive();
         if let Some(a) = self.input.accessible() {
             a.set_name("Search ReCircles");
         }
-        self.menu.borrow_mut().query = active.saved_query.clone();
-        self.set_input(&active.saved_query);
+        if was_password {
+            self.clear_sensitive_entry();
+        }
+        self.menu.borrow_mut().query = saved_query.clone();
+        self.set_input(&saved_query);
 
-        match active.callback {
+        match callback {
             InputCallback::BluetoothAlias => {
                 self.refresh();
                 let notice = format!("Adapter renamed to {value}");
                 self.run_bt_task(
                     "Updating adapter name…".into(),
                     notice,
-                    false,
                     false,
                     false,
                     move || bluetooth::set_alias(&value),
@@ -2810,19 +6253,23 @@ impl Picker {
                 self.refresh();
             }
             InputCallback::WifiPassword { ssid, saved_uuid } => {
-                self.refresh();
                 let notice = format!("Connected to {ssid}");
                 self.run_wifi_task(
                     format!("Connecting to {ssid}…"),
                     notice,
                     WifiTaskOptions::default(),
-                    move || wifi::connect_with_password(&ssid, saved_uuid.as_deref(), &value),
+                    move || {
+                        let mut password = value;
+                        let result =
+                            wifi::connect_with_password(&ssid, saved_uuid.as_deref(), &password);
+                        wipe_string(&mut password);
+                        result
+                    },
                 );
             }
             InputCallback::WifiHiddenPassword { ssid } => {
-                self.refresh();
                 let notice = format!("Connected to {ssid}");
-                let pw = (!value.is_empty()).then_some(value);
+                let mut pw = (!value.is_empty()).then_some(value);
                 self.run_wifi_task(
                     format!("Connecting to {ssid}…"),
                     notice,
@@ -2830,7 +6277,13 @@ impl Picker {
                         pop_to_root_on_success: true,
                         ..Default::default()
                     },
-                    move || wifi::connect_hidden(&ssid, pw.as_deref()),
+                    move || {
+                        let result = wifi::connect_hidden(&ssid, pw.as_deref());
+                        if let Some(secret) = pw.as_mut() {
+                            wipe_string(secret);
+                        }
+                        result
+                    },
                 );
             }
             InputCallback::CustomAction {
@@ -2906,6 +6359,121 @@ impl Picker {
                     msg,
                 );
             }
+            InputCallback::RenameFile { path } => match file_ops::rename_path(&path, &value) {
+                Ok(Some(new_path)) => {
+                    self.file_selection
+                        .borrow_mut()
+                        .replace_path(&path, new_path.clone());
+                    let mut next = self.config.borrow().clone();
+                    if next.files.replace_favorite_path(&path, &new_path) {
+                        let store = self.store.clone();
+                        self.run_foreground_task(
+                            "Saving favorites…",
+                            move || {
+                                store.save_config(&next)?;
+                                Ok(next)
+                            },
+                            move |p, result| {
+                                let notice = match result {
+                                    Ok(next) => {
+                                        p.config.replace(next);
+                                        format!("Renamed to {value}")
+                                    }
+                                    Err(err) => format!(
+                                        "Renamed to {value}, but could not update favorites: {err}"
+                                    ),
+                                };
+                                p.pending_file_notice.replace(Some(notice));
+                                p.filter();
+                            },
+                        );
+                        return;
+                    }
+                    self.pending_file_notice
+                        .replace(Some(format!("Renamed to {value}")));
+                    self.filter();
+                }
+                Ok(None) => {
+                    self.refresh();
+                }
+                Err(err) => {
+                    self.refresh();
+                    self.error(err);
+                }
+            },
+            InputCallback::CreateFileEntry { dir } => {
+                if value.contains('.') {
+                    self.open_file_prompt(ActiveFilePrompt::CreateEntryKind {
+                        dir,
+                        name: value,
+                        saved_query,
+                    });
+                } else {
+                    match file_ops::create_dir_entry(&dir, &value) {
+                        Ok(_) => {
+                            self.pending_file_notice
+                                .replace(Some(format!("Created folder {value}")));
+                            self.filter();
+                        }
+                        Err(err) => {
+                            self.refresh();
+                            self.error(err);
+                        }
+                    }
+                }
+            }
+            InputCallback::RenameApp {
+                id,
+                original_name,
+                mode,
+            } => match mode {
+                config::AppRenameMode::Alias => {
+                    let alias = (!value.is_empty() && value != original_name).then_some(value);
+                    let notice = match &alias {
+                        Some(name) => format!("Renamed app to {name}"),
+                        None => format!("Reset app name to {original_name}"),
+                    };
+                    let mut next = self.config.borrow().clone();
+                    if let Some(name) = alias {
+                        next.apps.aliases.insert(id, name);
+                    } else {
+                        next.apps.aliases.remove(&id);
+                    }
+                    self.save_settings_config(next, notice, |_| {});
+                }
+                config::AppRenameMode::DesktopOverride => {
+                    let store = self.store.clone();
+                    let mut next = self.config.borrow().clone();
+                    self.run_foreground_task(
+                        "Renaming application…",
+                        move || {
+                            apps::rename_desktop_override(&id, &value)?;
+                            let reloaded = apps::list()?;
+                            // Clear an alias that would hide the desktop override.
+                            let saved = if next.apps.aliases.remove(&id).is_some() {
+                                SavedConfig::write(&store, next).ok()
+                            } else {
+                                None
+                            };
+                            Ok((reloaded, saved, format!("Renamed app to {value}")))
+                        },
+                        |p, result| match result {
+                            Ok((reloaded, saved, notice)) => {
+                                if let Some(saved) = saved {
+                                    p.apply_saved_config(saved);
+                                }
+                                p.apps.replace(Some(reloaded));
+                                p.filter();
+                                p.show_notice(notice);
+                            }
+                            Err(err) => {
+                                p.refresh();
+                                p.error(err);
+                            }
+                        },
+                    );
+                }
+            },
             InputCallback::WifiHiddenSsid => unreachable!(),
         }
     }
@@ -2928,7 +6496,28 @@ impl Picker {
             return;
         }
         if let Some(cmd) = pre_cmd {
-            self.window.hide();
+            if self.windowed.get() {
+                if let Err(message) = config::run_command_with_input(&cmd, input_value.as_deref()) {
+                    self.error(message);
+                }
+                return;
+            }
+            if self.has_active_island_morph_session() {
+                self.release_overlay_input_grab();
+                if let Some(display) = gdk::Display::default() {
+                    display.sync();
+                }
+                match config::run_command_with_input(&cmd, input_value.as_deref()) {
+                    Ok(()) => self.request_close(),
+                    Err(message) => {
+                        self.restore_overlay_input_grab();
+                        self.error(message);
+                    }
+                }
+                return;
+            }
+            let win = self.current_window();
+            win.hide();
             if let Some(display) = gdk::Display::default() {
                 display.sync();
             }
@@ -2936,7 +6525,7 @@ impl Picker {
                 Ok(()) => gtk::main_quit(),
                 Err(message) => {
                     self.error(message);
-                    self.window.show();
+                    win.show();
                     self.input.grab_focus();
                 }
             }
@@ -2958,6 +6547,7 @@ impl Picker {
         let prev = self.back_stack.borrow_mut().pop();
         if let Some(prev) = prev {
             if prev != query {
+                self.motion.borrow_mut().kick_nav(-1.0, self.animate.get());
                 self.set_input(&prev);
             }
             return;
@@ -2974,7 +6564,7 @@ impl Picker {
             };
             if popped {
                 self.op_gen.set(self.op_gen.get().wrapping_add(1));
-                self.network_scanning.set(false);
+                self.network_loading.set(false);
                 self.busy_message.replace(None);
                 self.hover_position.set(None);
                 self.scroll.borrow_mut().reset();
@@ -2997,7 +6587,7 @@ impl Picker {
             };
             if popped {
                 self.op_gen.set(self.op_gen.get().wrapping_add(1));
-                self.network_scanning.set(false);
+                self.network_loading.set(false);
                 self.busy_message.replace(None);
                 self.hover_position.set(None);
                 self.scroll.borrow_mut().reset();
@@ -3013,15 +6603,6 @@ impl Picker {
             if self.pop_settings_view() {
                 return;
             }
-        }
-        if mode == Mode::Clipboard && self.clipboard_confirm_clear.replace(false) {
-            self.hover_position.set(None);
-            self.scroll.borrow_mut().reset();
-            self.back_stack.borrow_mut().clear();
-            self.menu.borrow_mut().query.clear();
-            self.set_input("");
-            self.filter();
-            return;
         }
         if mode == Mode::Custom {
             let popped_title = {
@@ -3051,7 +6632,9 @@ impl Picker {
             }
         }
         if self.standalone {
-            gtk::main_quit();
+            if !self.windowed.get() {
+                self.request_close();
+            }
         } else {
             self.enter(Mode::Home);
         }
@@ -3072,13 +6655,18 @@ impl Picker {
             .set(self.custom_request_id.get().wrapping_add(1));
         self.custom_loading.set(false);
         self.custom_loading_spin.set(false);
-        self.network_scanning.set(false);
+        self.network_loading.set(false);
         self.hover_position.set(None);
         self.scroll.borrow_mut().reset();
         self.provider_error.take();
         self.custom_menu.replace(Some(active));
-        *self.menu.borrow_mut() =
-            Menu::home_with(Vec::new(), self.config.borrow().appearance.overflow_layout);
+        {
+            let mut menu =
+                Menu::home_with(Vec::new(), self.config.borrow().appearance.overflow_layout);
+            self.sync_menu_windowed(&mut menu);
+            *self.menu.borrow_mut() = menu;
+        }
+        self.motion.borrow_mut().kick_nav(1.0, self.animate.get());
         self.back_stack.borrow_mut().clear();
         self.set_input("");
         {
@@ -3225,6 +6813,63 @@ impl Picker {
         self.filter();
     }
 
+    fn open_inline_custom_circle(self: &Rc<Self>, sub: config::SubmenuConfig) {
+        let next_title = {
+            let mut guard = self.custom_menu.borrow_mut();
+            let Some(active) = guard.as_mut() else {
+                return;
+            };
+            active.push_inline_circle(sub);
+            active.current_title().to_owned()
+        };
+        self.custom_request_id
+            .set(self.custom_request_id.get().wrapping_add(1));
+        self.custom_loading.set(false);
+        self.custom_loading_spin.set(false);
+        self.provider_error.take();
+        self.hover_position.set(None);
+        self.scroll.borrow_mut().reset();
+        self.back_stack.borrow_mut().clear();
+        {
+            let mut menu = self.menu.borrow_mut();
+            menu.title = next_title;
+            menu.query.clear();
+        }
+        self.set_input("");
+        self.filter();
+    }
+
+    fn dispatch_custom_action(self: &Rc<Self>, label: &str, action: &config::Action) {
+        if let Some(prompt_cfg) = action.input_prompt(label) {
+            self.open_input_prompt(
+                prompt_cfg,
+                InputCallback::CustomAction {
+                    command: action.as_command().map(str::to_owned),
+                    submenu: action.as_submenu().map(str::to_owned),
+                    reload: action.reloads(),
+                    loading_animation: action.loading_animation(),
+                    pop_on_exit: false,
+                },
+            );
+            return;
+        }
+        if let Some(inline_sub) = action.inline_list_submenu(label) {
+            self.open_inline_custom_list(inline_sub);
+            return;
+        }
+        if let Some(inline_circle) = action.inline_circle_submenu(label) {
+            self.open_inline_custom_circle(inline_circle);
+            return;
+        }
+        self.execute_custom_action(
+            action.as_command().map(str::to_owned),
+            action.as_submenu().map(str::to_owned),
+            action.reloads(),
+            action.loading_animation(),
+            Some(label.to_owned()),
+        );
+    }
+
     fn reload_custom_menu(
         self: &Rc<Self>,
         pre_command: Option<String>,
@@ -3356,24 +7001,34 @@ impl Picker {
     }
 
     fn enter(self: &Rc<Self>, mode: Mode) {
-        if let Some(prev) = self.input_prompt.borrow_mut().take()
-            && let InputCallback::BluetoothPin { reply } = prev.callback
-        {
-            let _ = reply.send(None);
-        }
+        self.discard_input_prompt();
         self.custom_request_id
             .set(self.custom_request_id.get().wrapping_add(1));
         self.custom_loading.set(false);
         self.custom_loading_spin.set(false);
         self.op_gen.set(self.op_gen.get().wrapping_add(1));
-        self.network_scanning.set(false);
+        self.network_loading.set(false);
         self.busy_message.replace(None);
         self.wifi_stack.borrow_mut().clear();
         self.bt_stack.borrow_mut().clear();
         self.settings_stack.borrow_mut().clear();
-        self.clipboard_confirm_clear.set(false);
+        self.notification_selection.borrow_mut().clear();
+        self.notification_prompt.replace(None);
+        self.open_notification.replace(None);
+        self.notif_reload_scheduled.set(false);
+        self.pending_notif_notice.replace(None);
+        self.clipboard_selection.borrow_mut().clear();
+        self.clipboard_prompt.replace(None);
+        self.file_selection.borrow_mut().clear();
+        self.file_prompt.replace(None);
+        self.hovered_drive.set(None);
+        self.pressed_drive.set(None);
+        self.progress_view.set(false);
+        self.pending_file_notice.replace(None);
         self.slider.replace(None);
         self.slider_original_value.set(None);
+        self.circle_view.replace(None);
+        self.circle_level_key.replace(None);
         self.show_help.set(false);
         self.key_capture.set(None);
         self.hover_position.set(None);
@@ -3382,9 +7037,17 @@ impl Picker {
         self.custom_menu.replace(None);
         {
             let cfg = self.config.borrow();
-            *self.menu.borrow_mut() =
-                Menu::home_with(self.store.home_targets(&cfg), cfg.appearance.overflow_layout);
+            let mut menu = Menu::home_with(
+                self.store.home_targets(&cfg, self.janodi_running.get()),
+                cfg.appearance.overflow_layout,
+            );
+            self.sync_menu_windowed(&mut menu);
+            *self.menu.borrow_mut() = menu;
         }
+        self.motion.borrow_mut().kick_nav(
+            if mode == Mode::Home { -1.0 } else { 1.0 },
+            self.animate.get(),
+        );
         self.back_stack.borrow_mut().clear();
         self.set_input("");
         self.menu.borrow_mut().mode = mode;
@@ -3399,9 +7062,11 @@ impl Picker {
                     self.bt_stack.borrow_mut().push(BluetoothView::Root);
                     self.bt_state.replace(None);
                 }
+                Mode::Notifications => {
+                    self.notification_items.replace(None);
+                }
                 Mode::Clipboard => {
                     self.clipboard_items.replace(None);
-                    self.clipboard_confirm_clear.set(false);
                 }
                 Mode::Settings => {
                     self.settings_stack.borrow_mut().push(SettingsView::Root);
@@ -3486,8 +7151,11 @@ impl Picker {
                         }
                     });
                 }
+                Mode::Notifications => {
+                    self.reload_notifications();
+                }
                 Mode::Clipboard => {
-                    self.reload_clipboard();
+                    self.load_clipboard(None);
                 }
                 _ => (),
             }
@@ -3495,31 +7163,211 @@ impl Picker {
             self.windows.replace(None);
             self.wifi_state.replace(None);
             self.bt_state.replace(None);
+            self.notification_items.replace(None);
+            self.notification_icons.borrow_mut().clear();
             self.clipboard_items.replace(None);
         }
         self.refresh();
     }
 
-    fn reload_clipboard(self: &Rc<Self>) {
+    fn reload_notifications(self: &Rc<Self>) {
         let op_id = self.op_gen.get().wrapping_add(1);
         self.op_gen.set(op_id);
         let p = self.clone();
         glib::MainContext::default().spawn_local(async move {
-            let result = gio::spawn_blocking(clipboard::list)
+            let result = gio::spawn_blocking(notifications::list)
                 .await
-                .expect("clipboard worker");
-            if p.op_gen.get() != op_id || p.menu.borrow().mode != Mode::Clipboard {
+                .expect("notifications worker");
+            if p.op_gen.get() != op_id || p.menu.borrow().mode != Mode::Notifications {
                 return;
             }
             match result {
                 Ok(items) => {
                     p.provider_error.take();
-                    p.clipboard_items.replace(Some(items));
+                    p.notification_selection
+                        .borrow_mut()
+                        .retain_existing(&items);
+                    let had_open = p.open_notification.borrow().is_some();
+                    if had_open {
+                        let updated_open = p.open_notification.borrow().as_ref().and_then(|open| {
+                            items.iter().find(|item| item.id == open.id).cloned()
+                        });
+                        if updated_open.is_none() {
+                            p.circle_view.replace(None);
+                            p.circle_level_key.replace(None);
+                        }
+                        p.open_notification.replace(updated_open);
+                    }
+                    p.notification_items.replace(Some(items));
                     p.filter();
                 }
-                Err(err) => p.provider_failed(err),
+                Err(err) => {
+                    p.notification_items.replace(None);
+                    p.open_notification.replace(None);
+                    p.circle_view.replace(None);
+                    p.circle_level_key.replace(None);
+                    p.provider_failed(err);
+                }
             }
         });
+    }
+
+    fn schedule_notifications_reload(self: &Rc<Self>) {
+        if self.notif_reload_scheduled.replace(true) {
+            return;
+        }
+        let p = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(50), move || {
+            p.notif_reload_scheduled.set(false);
+            if p.menu.borrow().mode == Mode::Notifications
+                && p.notification_prompt.borrow().is_none()
+            {
+                p.reload_notifications();
+            }
+        });
+    }
+
+    fn load_clipboard(self: &Rc<Self>, edit: Option<ClipboardEdit>) {
+        if self.clipboard_loading.replace(true) {
+            return;
+        }
+        let p = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let (notice, result) = gio::spawn_blocking(move || {
+                let notice = match edit {
+                    Some(ClipboardEdit::Delete(ids)) => {
+                        let count = ids.len();
+                        Some(match clipboard::delete_entries(&ids) {
+                            Ok(()) if count == 1 => "Deleted clipboard entry".into(),
+                            Ok(()) => format!("Deleted {count} clipboard entries"),
+                            Err(err) => err,
+                        })
+                    }
+                    None => None,
+                };
+                (notice, clipboard::list())
+            })
+            .await
+            .expect("clipboard worker");
+            p.clipboard_loading.set(false);
+            if p.menu.borrow().mode != Mode::Clipboard {
+                return;
+            }
+            match result {
+                Ok(items) => {
+                    p.provider_error.take();
+                    let existing: HashSet<&str> =
+                        items.iter().map(|item| item.id.as_str()).collect();
+                    p.clipboard_selection
+                        .borrow_mut()
+                        .retain(|id| existing.contains(id.as_str()));
+                    p.clipboard_items.replace(Some(items));
+                    p.filter();
+                    if let Some(notice) = notice {
+                        p.show_notice(notice);
+                    }
+                }
+                Err(err) => {
+                    p.clipboard_items.replace(None);
+                    p.filter();
+                    p.provider_failed(err);
+                }
+            }
+        });
+    }
+
+    fn handle_clipboard_shortcut(
+        self: &Rc<Self>,
+        event: &gdk::EventKey,
+        kb: &CompiledKeybinds,
+    ) -> bool {
+        let select_all = kb.file_select_all.matches(event);
+        let clear_selection = kb.file_clear_selection.matches(event);
+        let toggle_selection = kb.file_mark_delete.matches(event) || kb.file_select.matches(event);
+        let delete = kb.file_delete.matches(event);
+        if !(select_all || clear_selection || toggle_selection || delete) {
+            return false;
+        }
+        if self.clipboard_loading.get() || self.clipboard_items.borrow().is_none() {
+            return true;
+        }
+
+        let focused_id = || {
+            let menu = self.menu.borrow();
+            menu.selected
+                .and_then(|index| menu.visible().get(index))
+                .and_then(clipboard_target_id)
+                .map(str::to_owned)
+        };
+        if select_all {
+            let ids: HashSet<String> = self
+                .menu
+                .borrow()
+                .entries
+                .iter()
+                .filter_map(clipboard_target_id)
+                .map(str::to_owned)
+                .collect();
+            if ids.is_empty() {
+                self.show_notice("No clipboard entries to select".into());
+                return true;
+            }
+            self.clipboard_selection.replace(ids);
+        } else if clear_selection {
+            self.clipboard_selection.borrow_mut().clear();
+        } else if toggle_selection {
+            let Some(id) = focused_id() else {
+                self.show_notice("Select a clipboard entry first".into());
+                return true;
+            };
+            let mut selection = self.clipboard_selection.borrow_mut();
+            if !selection.remove(&id) {
+                selection.insert(id);
+            }
+        } else {
+            let mut ids: Vec<String> = self.clipboard_selection.borrow().iter().cloned().collect();
+            if ids.is_empty() {
+                let Some(id) = focused_id() else {
+                    self.show_notice("Select a clipboard entry first".into());
+                    return true;
+                };
+                ids.push(id);
+            }
+            if ids.len() > 1 {
+                self.open_clipboard_prompt(ClipboardEdit::Delete(ids));
+            } else {
+                self.load_clipboard(Some(ClipboardEdit::Delete(ids)));
+            }
+            return true;
+        }
+        self.menu.borrow_mut().message.clear();
+        self.refresh();
+        true
+    }
+
+    fn open_clipboard_prompt(self: &Rc<Self>, edit: ClipboardEdit) {
+        self.hover_position.set(None);
+        self.scroll.borrow_mut().reset();
+        self.thumb_grab.set(None);
+        let saved_query = std::mem::take(&mut self.menu.borrow_mut().query);
+        self.clipboard_prompt
+            .replace(Some(ActiveClipboardPrompt { edit, saved_query }));
+        self.set_input("");
+        self.filter();
+    }
+
+    fn finish_clipboard_prompt(self: &Rc<Self>, confirm: bool) {
+        let Some(prompt) = self.clipboard_prompt.borrow_mut().take() else {
+            return;
+        };
+        self.hover_position.set(None);
+        self.scroll.borrow_mut().reset();
+        self.menu.borrow_mut().query.clone_from(&prompt.saved_query);
+        self.set_input(&prompt.saved_query);
+        self.filter();
+        if confirm {
+            self.load_clipboard(Some(prompt.edit));
+        }
     }
 
     fn filter(self: &Rc<Self>) {
@@ -3528,13 +7376,35 @@ impl Picker {
         let mut custom_title: Option<String> = None;
         let mut idle_message = String::new();
         let mut settings_layout = config::MenuLayout::Ring;
+        let mut file_prompt_mode = false;
+        let mut notif_prompt_mode = false;
+        let mut clipboard_prompt_mode = false;
+        let mut notif_circle_mode = false;
         let entries = match mode {
             Mode::Home => return,
-            Mode::Apps => self
-                .apps
-                .borrow()
-                .as_ref()
-                .map(|a| menu::app_matches(a, &query, &self.history.borrow())),
+            Mode::Apps => {
+                let apps_cfg = self.config.borrow().apps.clone();
+                self.apps.borrow().as_ref().map(|a| {
+                    if apps_cfg.aliases.is_empty() {
+                        menu::app_matches(
+                            a,
+                            &query,
+                            &self.history.borrow(),
+                            apps_cfg.last_opened,
+                            &apps_cfg.favorites,
+                        )
+                    } else {
+                        let aliased = apps::with_aliases(a, &apps_cfg.aliases);
+                        menu::app_matches(
+                            &aliased,
+                            &query,
+                            &self.history.borrow(),
+                            apps_cfg.last_opened,
+                            &apps_cfg.favorites,
+                        )
+                    }
+                })
+            }
             Mode::Windows => self
                 .windows
                 .borrow()
@@ -3548,7 +7418,7 @@ impl Picker {
                     .cloned()
                     .unwrap_or(WifiView::Root);
                 custom_title = Some(view.title());
-                if self.network_scanning.get() {
+                if self.network_loading.get() {
                     None
                 } else {
                     self.wifi_state.borrow().as_ref().map(|state| {
@@ -3566,7 +7436,7 @@ impl Picker {
                     .cloned()
                     .unwrap_or(BluetoothView::Root);
                 custom_title = Some(view.title());
-                if self.network_scanning.get() {
+                if self.network_loading.get() {
                     None
                 } else {
                     self.bt_state.borrow().as_ref().map(|state| {
@@ -3576,20 +7446,68 @@ impl Picker {
                     })
                 }
             }
+            Mode::Notifications => {
+                if let Some(prompt) = self.notification_prompt.borrow().as_ref() {
+                    notif_prompt_mode = true;
+                    custom_title = Some(prompt.title());
+                    idle_message = prompt.idle_message();
+                    self.circle_view.replace(None);
+                    self.circle_level_key.replace(None);
+                    Some(prompt.items())
+                } else if let Some(item) = self.open_notification.borrow().clone() {
+                    notif_circle_mode = true;
+                    custom_title = Some(item.display_label());
+                    let icon = self.load_notification_icon(&item);
+                    let shortcuts = self.keybinds.borrow().number_shortcuts;
+                    let accent = if item.critical {
+                        self.palette.get().accent_windows
+                    } else {
+                        self.mode_accent(Mode::Notifications)
+                    };
+                    let mut next_state =
+                        notifications::build_circle_view(&item, icon, accent, shortcuts);
+                    let palette = self.palette.get();
+                    if let Some(bounds) = self.box_bounds() {
+                        next_state.ensure_layout_for_bounds(bounds, &palette);
+                    } else {
+                        next_state.ensure_layout(next_state.diameter(), &palette);
+                    }
+                    let level_key = format!("notif:{}:{}", item.id, item.revision);
+                    let same_level =
+                        self.circle_level_key.borrow().as_deref() == Some(level_key.as_str());
+                    if same_level
+                        && let Some(prev) = self.circle_view.borrow().as_ref()
+                    {
+                        next_state.scroll_y = prev.scroll_y.clamp(0.0, next_state.max_scroll);
+                        next_state.scroll_goal =
+                            prev.scroll_goal.clamp(0.0, next_state.max_scroll);
+                    }
+                    self.circle_level_key.replace(Some(level_key));
+                    self.circle_view.replace(Some(next_state));
+                    self.sync_circle_snapshot();
+                    Some(Vec::new())
+                } else {
+                    self.circle_view.replace(None);
+                    self.circle_level_key.replace(None);
+                    custom_title = Some("Notifications".into());
+                    self.notification_items
+                        .borrow()
+                        .as_ref()
+                        .map(|items| menu::notification_matches(items, &query))
+                }
+            }
             Mode::Clipboard => {
-                if self.clipboard_confirm_clear.get() {
-                    custom_title = Some("Clear Clipboard".into());
-                    idle_message = "Clear all saved clipboard history?".into();
-                    let entries = vec![ClipboardEntry::ConfirmClear, ClipboardEntry::CancelClear];
-                    Some(menu::clipboard_matches(&entries, &query))
+                if let Some(prompt) = self.clipboard_prompt.borrow().as_ref() {
+                    clipboard_prompt_mode = true;
+                    let (title, message, choices) = prompt.content();
+                    custom_title = Some(title.into());
+                    idle_message = message;
+                    Some(choices)
                 } else {
                     custom_title = Some("Clipboard".into());
                     self.clipboard_items.borrow().as_ref().map(|items| {
-                        let mut entries: Vec<ClipboardEntry> =
+                        let entries: Vec<ClipboardEntry> =
                             items.iter().cloned().map(ClipboardEntry::Item).collect();
-                        if !entries.is_empty() {
-                            entries.push(ClipboardEntry::ClearHistory);
-                        }
                         menu::clipboard_matches(&entries, &query)
                     })
                 }
@@ -3608,7 +7526,11 @@ impl Picker {
                 let items = settings::build_items(&cfg, &self.store, &view);
                 Some(menu::settings_matches(&items, &query))
             }
-            Mode::Custom if self.custom_loading.get() && self.custom_loading_spin.get() => None,
+            Mode::Custom if self.custom_loading.get() && self.custom_loading_spin.get() => {
+                self.circle_view.replace(None);
+                self.circle_level_key.replace(None);
+                None
+            }
             Mode::Custom => {
                 let custom_state = self.custom_menu.borrow().as_ref().map(|active| {
                     (
@@ -3617,10 +7539,21 @@ impl Picker {
                         active.current_prompt().map(str::to_owned),
                         active.current_items(),
                         active.current_input_action(),
+                        active.current_circle_config(),
+                        active.current_level_key(),
                     )
                 });
-                if let Some((title, layout, prompt, items, input_action)) = custom_state {
-                    custom_title = Some(title);
+                if let Some((
+                    title,
+                    layout,
+                    prompt,
+                    items,
+                    input_action,
+                    circle_cfg,
+                    level_key,
+                )) = custom_state
+                {
+                    custom_title = Some(title.clone());
                     if let Some(prompt_msg) = prompt {
                         idle_message = prompt_msg;
                     }
@@ -3628,6 +7561,8 @@ impl Picker {
                     if let Some((prompt_cfg, command, submenu, reload, loading_animation)) =
                         input_action
                     {
+                        self.circle_view.replace(None);
+                        self.circle_level_key.replace(None);
                         self.open_input_prompt(
                             prompt_cfg,
                             InputCallback::CustomAction {
@@ -3640,24 +7575,95 @@ impl Picker {
                         );
                         return;
                     }
-                    Some(menu::custom_matches(&items, &query))
+                    if let Some(cfg) = circle_cfg {
+                        let expanded = cfg.expand_blocks(self.store.dir());
+                        let mut img_sources = Vec::new();
+                        for blk in &expanded {
+                            blk.collect_images(&mut img_sources);
+                        }
+                        let mut images = HashMap::new();
+                        for src in img_sources {
+                            images
+                                .entry(src.clone())
+                                .or_insert_with(|| self.load_circle_image(&src));
+                        }
+                        let shortcuts = self.keybinds.borrow().number_shortcuts;
+                        let accent = self.mode_accent(Mode::Custom);
+                        let mut next_state = ring::circle::CircleViewState::new(
+                            title,
+                            cfg,
+                            expanded,
+                            images,
+                            shortcuts,
+                            accent,
+                        );
+                        let palette = self.palette.get();
+                        if let Some(bounds) = self.box_bounds() {
+                            next_state.ensure_layout_for_bounds(bounds, &palette);
+                        } else {
+                            next_state.ensure_layout(next_state.diameter(), &palette);
+                        }
+                        let same_level = self
+                            .circle_level_key
+                            .borrow()
+                            .as_deref()
+                            == Some(level_key.as_str());
+                        if same_level
+                            && let Some(prev) = self.circle_view.borrow().as_ref()
+                        {
+                            next_state.scroll_y = prev.scroll_y.clamp(0.0, next_state.max_scroll);
+                            next_state.scroll_goal =
+                                prev.scroll_goal.clamp(0.0, next_state.max_scroll);
+                            next_state.set_selected_button(prev.selected_button, true);
+                        }
+                        self.circle_level_key.replace(Some(level_key));
+                        self.circle_view.replace(Some(next_state));
+                        self.sync_circle_snapshot();
+                        Some(Vec::new())
+                    } else {
+                        self.circle_view.replace(None);
+                        self.circle_level_key.replace(None);
+                        Some(menu::custom_matches(&items, &query))
+                    }
+                } else {
+                    self.circle_view.replace(None);
+                    self.circle_level_key.replace(None);
+                    None
+                }
+            }
+            Mode::Files => {
+                if let Some(prompt) = self.file_prompt.borrow().as_ref() {
+                    file_prompt_mode = true;
+                    custom_title = Some(prompt.title());
+                    idle_message = prompt.idle_message();
+                    Some(prompt.items())
                 } else {
                     None
                 }
             }
-            Mode::Files => None,
         };
+        if mode != Mode::Custom && mode != Mode::Notifications {
+            self.circle_view.replace(None);
+            self.circle_level_key.replace(None);
+        }
+        let prompt_mode = file_prompt_mode || notif_prompt_mode || clipboard_prompt_mode;
         if mode == Mode::Settings {
             self.menu.borrow_mut().layout = settings_layout;
+        } else if prompt_mode {
+            self.menu.borrow_mut().layout = config::MenuLayout::List;
+        } else if notif_circle_mode {
+            self.menu.borrow_mut().layout = config::MenuLayout::Circle;
         } else if mode != Mode::Custom {
             self.menu.borrow_mut().layout = config::MenuLayout::Ring;
         }
         let mut menu = self.menu.borrow_mut();
         if let Some(title) = custom_title {
             menu.title = title;
+        } else if mode == Mode::Files {
+            menu.title.clear();
         }
         menu.idle_message = idle_message;
-        if mode == Mode::Files {
+        if mode == Mode::Files && !file_prompt_mode {
             // Keep drawing the previous results until the directory worker has the next set.
             menu.selected = None;
             menu.pressed = None;
@@ -3665,35 +7671,59 @@ impl Picker {
             menu.end_completion();
         } else if let Some(entries) = entries {
             menu.results(entries);
+            if prompt_mode && !menu.entries.is_empty() {
+                menu.selected = Some(0);
+            }
+            if mode == Mode::Notifications
+                && !notif_prompt_mode
+                && !notif_circle_mode
+                && let Some(notice) = self.pending_notif_notice.borrow_mut().take()
+            {
+                menu.message = notice;
+            }
         } else {
             menu.results(Vec::new());
             menu.message = self.provider_error.borrow().clone().unwrap_or_default();
         }
         drop(menu);
-        let start_file_worker = mode == Mode::Files && !self.file_worker.replace(true);
+        let reload_recent_drives = mode == Mode::Files && query.is_empty() && !file_prompt_mode;
+        if !reload_recent_drives {
+            self.hovered_drive.set(None);
+            self.pressed_drive.set(None);
+        }
+        let start_file_worker =
+            mode == Mode::Files && !file_prompt_mode && !self.file_worker.replace(true);
         self.refresh();
+        if reload_recent_drives {
+            self.reload_drives();
+        }
         if start_file_worker {
             let p = self.clone();
             glib::MainContext::default().spawn_local(async move {
                 // Coalesce keystrokes while a slow directory is being read.
-                while p.menu.borrow().mode == Mode::Files {
+                while p.menu.borrow().mode == Mode::Files && p.file_prompt.borrow().is_none() {
                     let current = p.menu.borrow().query.clone();
                     let query = current.clone();
                     let history = p.history.borrow().clone();
-                    let result = gio::spawn_blocking(move || files::entries(&query, &history))
-                        .await
-                        .expect("directory worker");
-                    if p.menu.borrow().mode != Mode::Files {
+                    let files_cfg = p.config.borrow().files.clone();
+                    let result =
+                        gio::spawn_blocking(move || files::entries(&query, &history, &files_cfg))
+                            .await
+                            .expect("directory worker");
+                    if p.menu.borrow().mode != Mode::Files || p.file_prompt.borrow().is_some() {
                         break;
                     }
                     if p.menu.borrow().query != current {
                         continue;
                     }
                     match result {
-                        Ok(entries) => p
-                            .menu
-                            .borrow_mut()
-                            .results(entries.into_iter().map(Target::File).collect()),
+                        Ok(entries) => {
+                            let mut menu = p.menu.borrow_mut();
+                            menu.results(entries.into_iter().map(Target::File).collect());
+                            if let Some(notice) = p.pending_file_notice.borrow_mut().take() {
+                                menu.message = notice;
+                            }
+                        }
                         Err(err) => {
                             p.menu.borrow_mut().results(Vec::new());
                             p.error(err.to_string());
@@ -3719,8 +7749,29 @@ impl Picker {
         self.queue_dirty();
     }
 
-    fn launch_and_quit(&self, launch: impl FnOnce() -> Result<(), String>) {
-        self.window.hide();
+    fn launch_and_quit(self: &Rc<Self>, launch: impl FnOnce() -> Result<(), String>) {
+        if self.windowed.get() {
+            if let Err(message) = launch() {
+                self.error(message);
+            }
+            return;
+        }
+        if self.has_active_island_morph_session() {
+            self.release_overlay_input_grab();
+            if let Some(display) = gdk::Display::default() {
+                display.sync();
+            }
+            match launch() {
+                Ok(()) => self.request_close(),
+                Err(message) => {
+                    self.restore_overlay_input_grab();
+                    self.error(message);
+                }
+            }
+            return;
+        }
+        let win = self.current_window();
+        win.hide();
         if let Some(display) = gdk::Display::default() {
             display.sync();
         }
@@ -3728,13 +7779,13 @@ impl Picker {
             Ok(()) => gtk::main_quit(),
             Err(message) => {
                 self.error(message);
-                self.window.show();
+                win.show();
                 self.input.grab_focus();
             }
         }
     }
 
-    fn open_current_folder(&self, query: &str) {
+    fn open_current_folder(self: &Rc<Self>, query: &str) {
         match files::current_folder(query) {
             Ok(Some(entry)) => self.launch_and_quit(|| {
                 files::open(&entry, false, &mut self.history.borrow_mut())
@@ -3745,9 +7796,1164 @@ impl Picker {
         }
     }
 
+    fn copy_current_folder_path(&self, query: &str) {
+        let folder = match files::current_folder(query) {
+            Ok(Some(folder)) => folder,
+            Ok(None) => {
+                self.show_notice("Open a folder first".into());
+                return;
+            }
+            Err(err) => {
+                self.error(err.to_string());
+                return;
+            }
+        };
+        let Some(path) = folder.path.to_str() else {
+            self.error("This folder's path cannot be copied as text".into());
+            return;
+        };
+        match clipboard::copy_text(path) {
+            Ok(()) => self.show_notice("Current folder path copied to clipboard".into()),
+            Err(err) => self.error(err),
+        }
+    }
+
+    fn key_in_prompt_menu(
+        self: &Rc<Self>,
+        event: &gdk::EventKey,
+        on_home: impl FnOnce(&Rc<Self>),
+        on_back: impl FnOnce(&Rc<Self>),
+    ) -> glib::Propagation {
+        use gdk::ModifierType as Mod;
+        let pressed = event.keyval();
+        let state = event.state();
+        let kb = self.keybinds.borrow().clone();
+
+        if kb.home.matches(event) {
+            if self.standalone && self.has_active_island_morph_session() {
+                self.request_close();
+            } else {
+                on_home(self);
+                if self.standalone {
+                    if !self.windowed.get() {
+                        gtk::main_quit();
+                    }
+                } else {
+                    self.enter(Mode::Home);
+                }
+            }
+            return glib::Propagation::Stop;
+        }
+        if kb.back.matches(event) || pressed == key::Escape {
+            on_back(self);
+            return glib::Propagation::Stop;
+        }
+        if kb.number_shortcuts
+            && !state.intersects(Mod::SUPER_MASK | Mod::META_MASK)
+            && let Some(index) = number_key(event)
+        {
+            let ctrl = state.contains(Mod::CONTROL_MASK);
+            let valid = {
+                let mut menu = self.menu.borrow_mut();
+                if index < menu.visible().len() {
+                    menu.selected = Some(index);
+                    menu.pressed = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if valid {
+                if ctrl {
+                    self.activate(index, false);
+                } else {
+                    self.refresh();
+                }
+            }
+            return glib::Propagation::Stop;
+        }
+        if kb.activate.matches(event) || matches!(pressed, key::Return | key::KP_Enter) {
+            let i = self.menu.borrow().selected.unwrap_or(0);
+            self.activate(i, false);
+            return glib::Propagation::Stop;
+        }
+        if kb.previous.matches(event) || matches!(pressed, key::Up | key::KP_Up) {
+            self.menu.borrow_mut().step(-1);
+            self.refresh();
+            return glib::Propagation::Stop;
+        }
+        if kb.next.matches(event) || matches!(pressed, key::Down | key::KP_Down) {
+            self.menu.borrow_mut().step(1);
+            self.refresh();
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Stop
+    }
+
+    fn key_in_file_prompt(self: &Rc<Self>, event: &gdk::EventKey) -> glib::Propagation {
+        self.key_in_prompt_menu(
+            event,
+            |p| {
+                p.file_prompt.replace(None);
+            },
+            |p| p.close_file_prompt(),
+        )
+    }
+
+    fn key_in_notification_prompt(self: &Rc<Self>, event: &gdk::EventKey) -> glib::Propagation {
+        self.key_in_prompt_menu(
+            event,
+            |p| {
+                p.notification_prompt.replace(None);
+            },
+            |p| p.close_notification_prompt(),
+        )
+    }
+
+    fn handle_notification_mark_delete(self: &Rc<Self>) {
+        let target = {
+            let menu = self.menu.borrow();
+            menu.selected.and_then(|i| menu.visible().get(i)).cloned()
+        };
+        let Some(Target::Notification(item)) = target else {
+            self.show_notice("Point at or select a notification first".into());
+            return;
+        };
+        let (marked, total) = self.notification_selection.borrow_mut().toggle(item.id);
+        let unit = if total == 1 {
+            "notification"
+        } else {
+            "notifications"
+        };
+        let msg = if total == 0 {
+            "Selection cleared".into()
+        } else if marked {
+            format!("Marked {total} {unit} for delete")
+        } else {
+            format!("Unmarked · {total} {unit} marked for delete")
+        };
+        self.menu.borrow_mut().message = msg;
+        self.refresh();
+    }
+
+    fn handle_notification_select_all(self: &Rc<Self>) {
+        let ids: Vec<u32> = {
+            let menu = self.menu.borrow();
+            menu.entries
+                .iter()
+                .filter_map(|target| match target {
+                    Target::Notification(item) => Some(item.id),
+                    _ => None,
+                })
+                .collect()
+        };
+        if ids.is_empty() {
+            self.show_notice("No notifications to select".into());
+            return;
+        }
+        let n = self.notification_selection.borrow_mut().select_all(ids);
+        let unit = if n == 1 {
+            "notification"
+        } else {
+            "notifications"
+        };
+        self.menu.borrow_mut().message = format!("Marked {n} {unit} for delete");
+        self.refresh();
+    }
+
+    fn handle_notification_clear_selection(self: &Rc<Self>) {
+        if self.notification_selection.borrow_mut().clear() {
+            self.menu.borrow_mut().message = "Selection cleared".into();
+            self.refresh();
+        }
+    }
+
+    fn handle_notification_delete(self: &Rc<Self>, query: &str) {
+        let ids = {
+            let sel = self.notification_selection.borrow();
+            if !sel.is_empty() {
+                sel.ids.clone()
+            } else {
+                drop(sel);
+                let focused = {
+                    let menu = self.menu.borrow();
+                    menu.selected.and_then(|i| menu.visible().get(i)).cloned()
+                };
+                match focused {
+                    Some(Target::Notification(item)) => vec![item.id],
+                    _ => {
+                        self.show_notice("Select notifications to delete first".into());
+                        return;
+                    }
+                }
+            }
+        };
+        if ids.len() == 1 {
+            self.execute_notification_delete(ids, None);
+        } else {
+            self.open_notification_prompt(ActiveNotificationPrompt {
+                ids,
+                saved_query: query.to_owned(),
+            });
+        }
+    }
+
+    fn open_notification_prompt(self: &Rc<Self>, prompt: ActiveNotificationPrompt) {
+        self.hover_position.set(None);
+        self.scroll.borrow_mut().reset();
+        self.thumb_grab.set(None);
+        self.notification_prompt.replace(Some(prompt));
+        self.menu.borrow_mut().query.clear();
+        self.set_input("");
+        self.filter();
+    }
+
+    fn close_notification_prompt(self: &Rc<Self>) {
+        let Some(prompt) = self.notification_prompt.borrow_mut().take() else {
+            return;
+        };
+        self.restore_notifications_query(&prompt.saved_query);
+    }
+
+    fn restore_notifications_query(self: &Rc<Self>, saved_query: &str) {
+        self.hover_position.set(None);
+        self.scroll.borrow_mut().reset();
+        {
+            let mut menu = self.menu.borrow_mut();
+            menu.title.clear();
+            menu.query = saved_query.to_owned();
+        }
+        self.set_input(saved_query);
+        self.filter();
+    }
+
+    fn handle_notification_prompt_action(self: &Rc<Self>, action: NotificationPromptAction) {
+        let Some(prompt) = self.notification_prompt.borrow_mut().take() else {
+            return;
+        };
+        match action {
+            NotificationPromptAction::CancelDelete => {
+                self.restore_notifications_query(&prompt.saved_query);
+            }
+            NotificationPromptAction::ConfirmDelete => {
+                self.execute_notification_delete(prompt.ids, Some(prompt.saved_query));
+            }
+        }
+    }
+
+    fn execute_notification_delete(
+        self: &Rc<Self>,
+        ids: Vec<u32>,
+        saved_query: Option<String>,
+    ) {
+        self.notification_selection.borrow_mut().remove_ids(&ids);
+        if let Some(q) = saved_query.as_deref() {
+            self.restore_notifications_query(q);
+        }
+        let op_id = self.op_gen.get().wrapping_add(1);
+        self.op_gen.set(op_id);
+        let total = ids.len();
+        let p = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let (removed, err) = gio::spawn_blocking(move || notifications::remove_many(&ids))
+                .await
+                .expect("notification delete worker");
+            if p.op_gen.get() != op_id || p.menu.borrow().mode != Mode::Notifications {
+                return;
+            }
+            let notice = if let Some(err) = err {
+                err
+            } else if removed == 0 {
+                "Notification already dismissed".to_owned()
+            } else if removed == 1 && total == 1 {
+                "Deleted notification".to_owned()
+            } else {
+                let unit = if removed == 1 {
+                    "notification"
+                } else {
+                    "notifications"
+                };
+                format!("Deleted {removed} {unit}")
+            };
+            p.pending_notif_notice.replace(Some(notice));
+            p.reload_notifications();
+        });
+    }
+
+    fn handle_file_paste_path(self: &Rc<Self>, query: String) {
+        let op_id = self.op_gen.get();
+        let panel = Rc::downgrade(self);
+        gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).request_text(move |_, text| {
+            let Some(p) = panel.upgrade() else {
+                return;
+            };
+            {
+                let menu = p.menu.borrow();
+                if p.op_gen.get() != op_id
+                    || menu.mode != Mode::Files
+                    || menu.query != query
+                    || p.is_closing_to_island()
+                    || p.file_prompt.borrow().is_some()
+                    || p.input_prompt.borrow().is_some()
+                    || p.progress_view_active()
+                {
+                    return;
+                }
+            }
+            let Some(path) = text.filter(|text| Path::new(text).is_absolute()) else {
+                p.show_notice("Clipboard does not contain a full path".into());
+                return;
+            };
+            if path != query {
+                p.push_back(&query);
+                p.set_input(path);
+            }
+        });
+    }
+
+    fn handle_file_stage(self: &Rc<Self>, action: Option<FileMark>) {
+        if let Some(op) = action {
+            let converted = self.file_selection.borrow_mut().convert_selected(op);
+            if let Some(n) = converted {
+                self.show_file_selection_message(op, n);
+                return;
+            }
+        }
+
+        let target = {
+            let menu = self.menu.borrow();
+            menu.selected.and_then(|i| menu.visible().get(i)).cloned()
+        };
+        let Some(Target::File(entry)) = target else {
+            self.show_notice("Point at or select a file first".into());
+            return;
+        };
+        if self.pick_files && entry.is_dir {
+            self.show_notice("Open a folder to select its files".into());
+            return;
+        }
+        if entry.is_home {
+            self.show_notice("Open a folder before staging Home".into());
+            return;
+        }
+        let (op, n) = {
+            let mut sel = self.file_selection.borrow_mut();
+            let n = match action {
+                Some(op) => sel.stage_item(op, entry.path),
+                None => sel.toggle_item(entry.path),
+            };
+            (sel.op.unwrap_or(FileMark::Selected), n)
+        };
+        self.show_file_selection_message(op, n);
+    }
+
+    fn handle_file_select_all(self: &Rc<Self>, query: &str) {
+        if query.is_empty() && !self.pick_files {
+            self.show_notice("Open a folder to select all files".into());
+            return;
+        }
+        let paths: Vec<PathBuf> = {
+            let menu = self.menu.borrow();
+            menu.entries
+                .iter()
+                .filter_map(|target| match target {
+                    Target::File(f) if !f.is_home && (!self.pick_files || !f.is_dir) => {
+                        Some(f.path.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        if paths.is_empty() {
+            self.show_notice("Folder is empty".into());
+            return;
+        }
+        let (op, n) = {
+            let mut sel = self.file_selection.borrow_mut();
+            let n = sel.select_all(paths);
+            (sel.op.unwrap_or(FileMark::Selected), n)
+        };
+        self.show_file_selection_message(op, n);
+    }
+
+    fn show_file_selection_message(self: &Rc<Self>, op: FileMark, n: usize) {
+        let unit = if n == 1 { "item" } else { "items" };
+        let msg = match op {
+            _ if n == 0 => "Selection cleared".into(),
+            FileMark::Copy => format!("Ready to copy {n} {unit}"),
+            FileMark::Cut => format!("Ready to move {n} {unit}"),
+            FileMark::Delete => format!("Marked {n} {unit} for delete"),
+            FileMark::Selected => format!("Selected {n} {unit}"),
+            FileMark::Favorite => String::new(),
+        };
+        self.menu.borrow_mut().message = msg;
+        self.refresh();
+    }
+
+    fn handle_file_new(self: &Rc<Self>, query: &str) {
+        let dir = match files::current_folder(query) {
+            Ok(Some(entry)) => entry.path,
+            Ok(None) => {
+                self.show_notice("Open a folder before creating a new item".into());
+                return;
+            }
+            Err(err) => {
+                self.error(err.to_string());
+                return;
+            }
+        };
+        self.open_input_prompt(
+            config::InputPromptConfig {
+                title: Some("New Folder / File".into()),
+                placeholder: Some("Name…".into()),
+                default: None,
+                allow_empty: false,
+                ..Default::default()
+            },
+            InputCallback::CreateFileEntry { dir },
+        );
+    }
+
+    fn handle_rename_file(self: &Rc<Self>) {
+        let target = {
+            let menu = self.menu.borrow();
+            menu.selected.and_then(|i| menu.visible().get(i)).cloned()
+        };
+        let Some(Target::File(entry)) = target else {
+            self.show_notice("Point at or select a file or folder first".into());
+            return;
+        };
+        if entry.is_home {
+            self.show_notice("Open a folder before renaming Home".into());
+            return;
+        }
+        let Some(current_name) = entry.path.file_name().map(|n| n.to_string_lossy().into_owned())
+        else {
+            self.show_notice("Cannot rename this item".into());
+            return;
+        };
+        let select_end = rename_selection_end(&current_name, entry.is_dir);
+        let title = if entry.is_dir {
+            "Rename Folder"
+        } else {
+            "Rename File"
+        };
+        self.open_input_prompt(
+            config::InputPromptConfig {
+                title: Some(title.into()),
+                placeholder: Some("New name…".into()),
+                default: Some(current_name),
+                allow_empty: false,
+                ..Default::default()
+            },
+            InputCallback::RenameFile { path: entry.path },
+        );
+        self.input.select_region(0, select_end);
+        self.sync_input_snapshot();
+        self.queue_dirty();
+    }
+
+    fn handle_rename_app(self: &Rc<Self>) {
+        let target = {
+            let menu = self.menu.borrow();
+            menu.selected.and_then(|i| menu.visible().get(i)).cloned()
+        };
+        let Some(Target::App(app)) = target else {
+            self.show_notice("Point at or select an app first".into());
+            return;
+        };
+        let rename_mode = self.config.borrow().apps.rename_mode;
+        let original_name = self
+            .apps
+            .borrow()
+            .as_ref()
+            .and_then(|list| list.iter().find(|a| a.id == app.id).map(|a| a.name.clone()))
+            .unwrap_or_else(|| app.name.clone());
+        let (title, placeholder, allow_empty) = match rename_mode {
+            config::AppRenameMode::Alias => (
+                "Rename App (empty = default)".to_owned(),
+                format!("Default: {original_name}"),
+                true,
+            ),
+            config::AppRenameMode::DesktopOverride => (
+                "Rename App (.desktop)".to_owned(),
+                "New app name…".to_owned(),
+                false,
+            ),
+        };
+        self.open_input_prompt(
+            config::InputPromptConfig {
+                title: Some(title),
+                placeholder: Some(placeholder),
+                default: Some(app.name),
+                allow_empty,
+                ..Default::default()
+            },
+            InputCallback::RenameApp {
+                id: app.id,
+                original_name,
+                mode: rename_mode,
+            },
+        );
+        self.input.select_region(0, -1);
+        self.sync_input_snapshot();
+        self.queue_dirty();
+    }
+
+    fn handle_toggle_favorite_file(self: &Rc<Self>) {
+        let (target, at_root) = {
+            let menu = self.menu.borrow();
+            (
+                menu.selected.and_then(|i| menu.visible().get(i)).cloned(),
+                menu.query.is_empty(),
+            )
+        };
+        let Some(Target::File(entry)) = target else {
+            self.show_notice("Point at or select a file or folder first".into());
+            return;
+        };
+        let store = self.store.clone();
+        let mut next = self.config.borrow().clone();
+        self.run_foreground_task(
+            "Saving favorites…",
+            move || {
+                if entry.is_home || files::is_home_path(&entry.path) {
+                    return Err("Home is already pinned first".into());
+                }
+                let key = config::normalize_favorite_path(&entry.path)
+                    .ok_or("Cannot favorite this path")?;
+                let favorites = &mut next.files.favorites;
+                let existing_pos = favorites.iter().position(|fav| fav == &key).or_else(|| {
+                    let canon = entry.path.canonicalize().ok()?;
+                    favorites
+                        .iter()
+                        .position(|fav| Path::new(fav).canonicalize().ok().as_ref() == Some(&canon))
+                });
+                let label = entry.label();
+                let notice = if let Some(pos) = existing_pos {
+                    favorites.remove(pos);
+                    format!("Removed {label} from favorites")
+                } else {
+                    if favorites.len() >= config::MAX_FAVORITE_FILES {
+                        favorites.retain(|fav| Path::new(fav).exists());
+                    }
+                    if favorites.len() >= config::MAX_FAVORITE_FILES {
+                        return Err(format!(
+                            "You can have at most {} favorite folders/files",
+                            config::MAX_FAVORITE_FILES
+                        ));
+                    }
+                    favorites.push(key);
+                    format!("Added {label} to favorites")
+                };
+                store.save_config(&next)?;
+                Ok((next, notice))
+            },
+            move |p, result| match result {
+                Ok((next, notice)) => {
+                    p.config.replace(next);
+                    if at_root {
+                        p.pending_file_notice.replace(Some(notice));
+                        p.filter();
+                    } else {
+                        p.refresh();
+                        p.show_notice(notice);
+                    }
+                }
+                Err(err) => {
+                    p.refresh();
+                    p.show_notice(err);
+                }
+            },
+        );
+    }
+
+    fn handle_toggle_favorite_app(self: &Rc<Self>) {
+        let target = {
+            let menu = self.menu.borrow();
+            menu.selected.and_then(|i| menu.visible().get(i)).cloned()
+        };
+        let Some(Target::App(app)) = target else {
+            self.show_notice("Point at or select an app first".into());
+            return;
+        };
+        let mut next = self.config.borrow().clone();
+        let notice = if let Some(pos) = next.apps.favorites.iter().position(|id| id == &app.id) {
+            next.apps.favorites.remove(pos);
+            format!("Removed {} from favorites", app.name)
+        } else {
+            next.apps.favorites.push(app.id);
+            format!("Added {} to favorites", app.name)
+        };
+        let store = self.store.clone();
+        self.run_foreground_task(
+            "Saving favorites…",
+            move || {
+                store.save_config(&next)?;
+                Ok(next)
+            },
+            move |p, result| match result {
+                Ok(next) => {
+                    p.config.replace(next);
+                    p.filter();
+                    p.show_notice(notice);
+                }
+                Err(err) => {
+                    p.refresh();
+                    p.error(err);
+                }
+            },
+        );
+    }
+
+    fn handle_file_clear_selection(self: &Rc<Self>) {
+        if self.file_selection.borrow_mut().clear() {
+            self.menu.borrow_mut().message = "Selection cleared".into();
+            self.refresh();
+        }
+    }
+
+    fn handle_file_delete(self: &Rc<Self>, query: &str) {
+        if let Some(notice) = self.file_op_busy_notice() {
+            self.show_notice(notice);
+            return;
+        }
+        let paths = {
+            let sel = self.file_selection.borrow();
+            match sel.op {
+                Some(FileMark::Delete | FileMark::Selected) if !sel.is_empty() => sel.paths.clone(),
+                Some(FileMark::Copy | FileMark::Cut) if !sel.is_empty() => {
+                    drop(sel);
+                    self.show_notice(
+                        "Mark files for deletion first, or unselect staged copy/move".into(),
+                    );
+                    return;
+                }
+                _ => {
+                    drop(sel);
+                    let focused = {
+                        let menu = self.menu.borrow();
+                        menu.selected.and_then(|i| menu.visible().get(i)).cloned()
+                    };
+                    match focused {
+                        Some(Target::File(entry)) if !entry.is_home => vec![entry.path],
+                        Some(Target::File(_)) => {
+                            self.show_notice("Open a folder before deleting files".into());
+                            return;
+                        }
+                        _ => {
+                            self.show_notice("Select files to delete first".into());
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        self.open_file_prompt(ActiveFilePrompt::ConfirmDelete {
+            paths,
+            saved_query: query.to_owned(),
+        });
+    }
+
+    fn handle_file_paste(self: &Rc<Self>, query: &str) {
+        if let Some(notice) = self.file_op_busy_notice() {
+            self.show_notice(notice);
+            return;
+        }
+        let dest_dir = match files::current_folder(query) {
+            Ok(Some(entry)) => entry.path,
+            Ok(None) => {
+                self.show_notice("Open a destination folder before pasting".into());
+                return;
+            }
+            Err(err) => {
+                self.error(err.to_string());
+                return;
+            }
+        };
+
+        let (kind, sources) = {
+            let sel = self.file_selection.borrow();
+            if sel.is_empty() {
+                drop(sel);
+                self.show_notice("Nothing staged to paste".into());
+                return;
+            }
+            match sel.op {
+                Some(FileMark::Copy) => (TransferKind::Copy, sel.paths.clone()),
+                Some(FileMark::Cut) => (TransferKind::Move, sel.paths.clone()),
+                Some(FileMark::Selected) => {
+                    drop(sel);
+                    self.show_notice("Copy or cut selected files before pasting".into());
+                    return;
+                }
+                Some(FileMark::Delete | FileMark::Favorite) | None => {
+                    drop(sel);
+                    self.show_notice("Files are marked for delete, not copy/move".into());
+                    return;
+                }
+            }
+        };
+
+        let saved_query = query.to_owned();
+        let op_id = self.op_gen.get().wrapping_add(1);
+        self.op_gen.set(op_id);
+        let p = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let inspect = gio::spawn_blocking(move || {
+                file_ops::inspect_paste(kind, &sources, &dest_dir)
+            })
+            .await
+            .expect("paste inspect worker");
+            if p.op_gen.get() != op_id
+                || p.menu.borrow().mode != Mode::Files
+                || p.file_prompt.borrow().is_some()
+            {
+                return;
+            }
+            if let Some(notice) = p.file_op_busy_notice() {
+                p.show_notice(notice);
+                return;
+            }
+            match inspect {
+                Err(err) => p.error(err),
+                Ok(plan) => {
+                    if plan.valid_sources.is_empty() {
+                        p.file_selection.borrow_mut().clear();
+                        let msg = if plan.skipped_same_dir > 0 {
+                            "Already in this folder".into()
+                        } else if plan.missing_sources > 0 {
+                            "Staged files no longer exist".into()
+                        } else {
+                            "Nothing to paste".into()
+                        };
+                        p.menu.borrow_mut().message = msg;
+                        p.refresh();
+                    } else if !plan.conflicts.is_empty() {
+                        p.open_file_prompt(ActiveFilePrompt::PasteConflict {
+                            kind,
+                            sources: plan.valid_sources,
+                            dest_dir: plan.dest_dir,
+                            conflicts: plan.conflicts,
+                            has_dir_conflict: plan.has_dir_conflict,
+                            saved_query,
+                        });
+                    } else {
+                        p.start_file_transfer(
+                            kind,
+                            plan.valid_sources,
+                            plan.dest_dir,
+                            ConflictPolicy::Rename,
+                            saved_query,
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    fn open_file_prompt(self: &Rc<Self>, prompt: ActiveFilePrompt) {
+        self.hover_position.set(None);
+        self.scroll.borrow_mut().reset();
+        self.thumb_grab.set(None);
+        self.file_prompt.replace(Some(prompt));
+        self.menu.borrow_mut().query.clear();
+        self.set_input("");
+        self.filter();
+    }
+
+    fn close_file_prompt(self: &Rc<Self>) {
+        let Some(prompt) = self.file_prompt.borrow_mut().take() else {
+            return;
+        };
+        let saved_query = prompt.saved_query().to_owned();
+        self.hover_position.set(None);
+        self.scroll.borrow_mut().reset();
+        {
+            let mut menu = self.menu.borrow_mut();
+            menu.title.clear();
+            menu.query = saved_query.clone();
+        }
+        self.set_input(&saved_query);
+        self.filter();
+    }
+
+    fn handle_file_prompt_action(self: &Rc<Self>, action: FilePromptAction) {
+        let Some(prompt) = self.file_prompt.borrow_mut().take() else {
+            return;
+        };
+        match (prompt, action) {
+            (
+                ActiveFilePrompt::ConfirmDelete { saved_query, .. },
+                FilePromptAction::CancelDelete,
+            )
+            | (
+                ActiveFilePrompt::PasteConflict { saved_query, .. },
+                FilePromptAction::CancelPaste,
+            )
+            | (
+                ActiveFilePrompt::CreateEntryKind { saved_query, .. },
+                FilePromptAction::CancelCreate,
+            ) => {
+                self.restore_files_query(&saved_query);
+            }
+            (
+                ActiveFilePrompt::CreateEntryKind {
+                    dir,
+                    name,
+                    saved_query,
+                },
+                FilePromptAction::CreateFile,
+            ) => match file_ops::create_file_entry(&dir, &name) {
+                Ok(_) => {
+                    self.pending_file_notice
+                        .replace(Some(format!("Created file {name}")));
+                    self.restore_files_query(&saved_query);
+                }
+                Err(err) => {
+                    eprintln!("ReCircles: {err}");
+                    self.pending_file_notice.replace(Some(err));
+                    self.restore_files_query(&saved_query);
+                }
+            },
+            (
+                ActiveFilePrompt::CreateEntryKind {
+                    dir,
+                    name,
+                    saved_query,
+                },
+                FilePromptAction::CreateFolder,
+            ) => match file_ops::create_dir_entry(&dir, &name) {
+                Ok(_) => {
+                    self.pending_file_notice
+                        .replace(Some(format!("Created folder {name}")));
+                    self.restore_files_query(&saved_query);
+                }
+                Err(err) => {
+                    eprintln!("ReCircles: {err}");
+                    self.pending_file_notice.replace(Some(err));
+                    self.restore_files_query(&saved_query);
+                }
+            },
+            (
+                ActiveFilePrompt::ConfirmDelete { paths, saved_query },
+                FilePromptAction::TrashDelete,
+            ) => {
+                self.start_file_delete(DeleteKind::Trash, paths, saved_query);
+            }
+            (
+                ActiveFilePrompt::ConfirmDelete { paths, saved_query },
+                FilePromptAction::PermanentDelete,
+            ) => {
+                self.start_file_delete(DeleteKind::Permanent, paths, saved_query);
+            }
+            (
+                ActiveFilePrompt::PasteConflict {
+                    kind,
+                    sources,
+                    dest_dir,
+                    saved_query,
+                    ..
+                },
+                FilePromptAction::RenamePaste,
+            ) => {
+                self.start_file_transfer(
+                    kind,
+                    sources,
+                    dest_dir,
+                    ConflictPolicy::Rename,
+                    saved_query,
+                );
+            }
+            (
+                ActiveFilePrompt::PasteConflict {
+                    kind,
+                    sources,
+                    dest_dir,
+                    saved_query,
+                    ..
+                },
+                FilePromptAction::MergeOverwritePaste,
+            ) => {
+                self.start_file_transfer(
+                    kind,
+                    sources,
+                    dest_dir,
+                    ConflictPolicy::MergeOverwrite,
+                    saved_query,
+                );
+            }
+            (prompt, _) => {
+                self.restore_files_query(prompt.saved_query());
+            }
+        }
+    }
+
+    fn restore_files_query(self: &Rc<Self>, saved_query: &str) {
+        self.hover_position.set(None);
+        self.scroll.borrow_mut().reset();
+        {
+            let mut menu = self.menu.borrow_mut();
+            menu.title.clear();
+            menu.query = saved_query.to_owned();
+        }
+        self.set_input(saved_query);
+        self.filter();
+    }
+
+    fn spawn_file_op_poll_timer(self: &Rc<Self>) {
+        let poll_gen = self.file_op_poll_gen.get().wrapping_add(1);
+        self.file_op_poll_gen.set(poll_gen);
+        let p = self.clone();
+        glib::timeout_add_local(Duration::from_millis(100), move || {
+            if p.file_op_poll_gen.get() != poll_gen {
+                return glib::ControlFlow::Break;
+            }
+            if p.poll_file_op() {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+    }
+
+    /// Recheck the worker at the point of use as well as on the periodic timer.
+    fn poll_file_op(self: &Rc<Self>) -> bool {
+        let poll = {
+            let mut guard = self.file_op.borrow_mut();
+            match guard.as_mut() {
+                Some(op) => op.poll(),
+                None => return false,
+            }
+        };
+        match poll {
+            PollResult::Unchanged => true,
+            PollResult::Updated { notifier_changed } => {
+                if self.shows_launcher_progress() {
+                    let frac = self
+                        .file_op
+                        .borrow()
+                        .as_ref()
+                        .and_then(|op| op.progress_display().0);
+                    let animate = self.animate.get();
+                    let moving = self.motion.borrow_mut().set_progress(true, frac, animate);
+                    if notifier_changed {
+                        self.painted_bounds.set(None);
+                        self.sync_windowed_grid_dimensions();
+                        self.refresh();
+                    } else {
+                        self.redraw(moving);
+                    }
+                } else if notifier_changed {
+                    self.bubble_rect.set(None);
+                    self.painted_bounds.set(None);
+                    self.sync_windowed_grid_dimensions();
+                    self.refresh();
+                }
+                true
+            }
+            PollResult::Finished { summary, notifier } => {
+                self.complete_file_op(summary, notifier != OpNotifier::Janodi);
+                false
+            }
+            PollResult::Lost { summary, .. } => {
+                self.complete_file_op(summary, true);
+                false
+            }
+        }
+    }
+
+    fn file_op_busy_notice(self: &Rc<Self>) -> Option<String> {
+        if !self.poll_file_op() {
+            return None;
+        }
+        let guard = self.file_op.borrow();
+        let op = guard.as_ref()?;
+        Some(if op.is_cancelling() {
+            format!("Cancelling {}", op.title)
+        } else {
+            format!("In progress: {}", op.title)
+        })
+    }
+
+    fn complete_file_op(self: &Rc<Self>, summary: String, show_in_launcher: bool) {
+        self.file_op_poll_gen
+            .set(self.file_op_poll_gen.get().wrapping_add(1));
+        self.file_op.replace(None);
+        self.bubble_rect.set(None);
+        self.progress_view.set(false);
+        let animate = self.animate.get();
+        let _ = self.motion.borrow_mut().set_progress(false, None, animate);
+        self.painted_bounds.set(None);
+        self.sync_windowed_grid_dimensions();
+
+        let in_files = self.menu.borrow().mode == Mode::Files && self.file_prompt.borrow().is_none();
+        if in_files {
+            if show_in_launcher {
+                self.pending_file_notice.replace(Some(summary));
+            }
+            self.filter();
+        } else {
+            if show_in_launcher {
+                self.show_notice(summary);
+            }
+            self.refresh();
+        }
+    }
+
+    fn launch_file_op(
+        self: &Rc<Self>,
+        title: String,
+        accent: ring::Rgb,
+        prefer_bytes: bool,
+        action: OpAction,
+        saved_query: String,
+    ) {
+        if let Some(notice) = self.file_op_busy_notice() {
+            self.restore_files_query(&saved_query);
+            self.show_notice(notice);
+            return;
+        }
+        let notifier = if notifications::janodi_is_notification_daemon() {
+            OpNotifier::Janodi
+        } else {
+            OpNotifier::Launcher
+        };
+        let spec = OpSpec {
+            id: file_op_host::generate_op_id(),
+            title,
+            accent: [accent.0, accent.1, accent.2],
+            prefer_bytes,
+            notifier,
+            action,
+        };
+        match file_op_host::spawn_operation(&spec) {
+            Ok(op) => {
+                self.file_selection.borrow_mut().clear();
+                let shows_bubble = op.shows_bubble();
+                self.file_op.replace(Some(op));
+                self.progress_view.set(false);
+                self.spawn_file_op_poll_timer();
+                if shows_bubble {
+                    self.painted_bounds.set(None);
+                    self.sync_windowed_grid_dimensions();
+                }
+                self.restore_files_query(&saved_query);
+            }
+            Err(err) => {
+                self.restore_files_query(&saved_query);
+                self.error(err);
+            }
+        }
+    }
+
+    fn start_file_transfer(
+        self: &Rc<Self>,
+        kind: TransferKind,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        policy: ConflictPolicy,
+        saved_query: String,
+    ) {
+        let count = sources.len();
+        let unit = if count == 1 { "item" } else { "items" };
+        let title = match kind {
+            TransferKind::Copy => format!("Copying {count} {unit}"),
+            TransferKind::Move => format!("Moving {count} {unit}"),
+        };
+        let palette = self.palette.get();
+        let accent = match kind {
+            TransferKind::Copy => palette.accent_wifi,
+            TransferKind::Move => palette.accent_apps,
+        };
+        self.launch_file_op(
+            title,
+            accent,
+            true,
+            OpAction::Paste {
+                transfer: kind,
+                sources,
+                dest_dir,
+                policy,
+            },
+            saved_query,
+        );
+    }
+
+    fn start_file_delete(
+        self: &Rc<Self>,
+        kind: DeleteKind,
+        paths: Vec<PathBuf>,
+        saved_query: String,
+    ) {
+        let count = paths.len();
+        let unit = if count == 1 { "item" } else { "items" };
+        let title = match kind {
+            DeleteKind::Trash => format!("Moving {count} {unit} to Trash"),
+            DeleteKind::Permanent => format!("Deleting {count} {unit}"),
+        };
+        let palette = self.palette.get();
+        let accent = match kind {
+            DeleteKind::Trash => palette.accent_files,
+            DeleteKind::Permanent => palette.accent_windows,
+        };
+        self.launch_file_op(
+            title,
+            accent,
+            matches!(kind, DeleteKind::Trash),
+            OpAction::Delete {
+                delete: kind,
+                paths,
+            },
+            saved_query,
+        );
+    }
+
+    fn finish_file_choice(self: &Rc<Self>, paths: &[PathBuf]) {
+        use std::{io::Write, os::unix::ffi::OsStrExt};
+        let mut out = std::io::stdout().lock();
+        let mut write_paths = || -> std::io::Result<()> {
+            for path in paths {
+                out.write_all(path.as_os_str().as_bytes())?;
+                out.write_all(&[0])?;
+            }
+            out.flush()
+        };
+        if let Err(err) = write_paths() {
+            self.error(err.to_string());
+        } else {
+            self.request_close();
+        }
+    }
+
     fn activate(self: &Rc<Self>, index: usize, secondary: bool) {
         if self.file_search_pending(self.menu.borrow().mode) || self.custom_loading.get() {
             return;
+        }
+        if self.pick_files && self.menu.borrow().mode == Mode::Files {
+            let file = match self.menu.borrow().visible().get(index) {
+                Some(Target::File(file)) => Some(file.clone()),
+                _ => None,
+            };
+            if secondary {
+                if let Some(file) = file.filter(|f| !f.is_dir) {
+                    let n = self.file_selection.borrow_mut().toggle_item(file.path);
+                    self.show_file_selection_message(FileMark::Selected, n);
+                }
+                return;
+            }
+            let mut paths = self.file_selection.borrow().paths.clone();
+            if file.as_ref().is_some_and(|f| f.is_dir) {
+                paths.clear();
+            } else if paths.is_empty()
+                && let Some(file) = file
+            {
+                paths.push(file.path);
+            }
+            if !paths.is_empty() {
+                self.finish_file_choice(&paths);
+                return;
+            }
         }
         let Some(target) = self.menu.borrow().visible().get(index).cloned() else {
             return;
@@ -3772,30 +8978,7 @@ impl Picker {
             let Some(action) = item.action(secondary) else {
                 return;
             };
-            if let Some(prompt_cfg) = action.input_prompt(&item.label) {
-                self.open_input_prompt(
-                    prompt_cfg,
-                    InputCallback::CustomAction {
-                        command: action.as_command().map(str::to_owned),
-                        submenu: action.as_submenu().map(str::to_owned),
-                        reload: action.reloads(),
-                        loading_animation: action.loading_animation(),
-                        pop_on_exit: false,
-                    },
-                );
-                return;
-            }
-            if let Some(inline_sub) = action.inline_list_submenu(&item.label) {
-                self.open_inline_custom_list(inline_sub);
-                return;
-            }
-            self.execute_custom_action(
-                action.as_command().map(str::to_owned),
-                action.as_submenu().map(str::to_owned),
-                action.reloads(),
-                action.loading_animation(),
-                Some(item.label.clone()),
-            );
+            self.dispatch_custom_action(&item.label, action);
             return;
         }
         if let Target::Wifi(item) = target {
@@ -3826,62 +9009,46 @@ impl Picker {
             }
             return;
         }
+        if let Target::Notification(item) = target {
+            if !secondary {
+                self.hover_position.set(None);
+                self.scroll.borrow_mut().reset();
+                self.open_notification.replace(Some(item));
+                self.filter();
+            }
+            return;
+        }
+        if let Target::NotificationPrompt(item) = target {
+            if !secondary {
+                self.handle_notification_prompt_action(item.action);
+            }
+            return;
+        }
         if let Target::Clipboard(entry) = target {
+            if self.clipboard_loading.get() {
+                return;
+            }
             match entry {
                 ClipboardEntry::Item(item) => {
                     if secondary {
-                        let id = item.id.clone();
-                        let p = self.clone();
-                        glib::MainContext::default().spawn_local(async move {
-                            let res = gio::spawn_blocking(move || clipboard::delete_entry(&id))
-                                .await
-                                .expect("clipboard delete worker");
-                            match res {
-                                Ok(()) => {
-                                    p.reload_clipboard();
-                                    p.show_notice("Deleted clipboard entry".into());
-                                }
-                                Err(err) => p.show_notice(err),
-                            }
-                        });
+                        self.load_clipboard(Some(ClipboardEdit::Delete(vec![item.id])));
+                    } else if self.windowed.get() {
+                        match clipboard::copy_to_clipboard(&item.id) {
+                            Ok(()) => self.show_notice("Copied to clipboard".into()),
+                            Err(err) => self.error(err),
+                        }
                     } else {
                         self.launch_and_quit(|| clipboard::copy_to_clipboard(&item.id));
                     }
                 }
-                ClipboardEntry::ClearHistory => {
+                ClipboardEntry::ConfirmDelete { .. } => {
                     if !secondary {
-                        self.clipboard_confirm_clear.set(true);
-                        self.hover_position.set(None);
-                        self.scroll.borrow_mut().reset();
-                        self.back_stack.borrow_mut().clear();
-                        self.menu.borrow_mut().query.clear();
-                        self.set_input("");
-                        self.filter();
+                        self.finish_clipboard_prompt(true);
                     }
                 }
-                ClipboardEntry::ConfirmClear => {
+                ClipboardEntry::CancelDelete => {
                     if !secondary {
-                        self.clipboard_confirm_clear.set(false);
-                        let p = self.clone();
-                        glib::MainContext::default().spawn_local(async move {
-                            let res = gio::spawn_blocking(clipboard::clear_history)
-                                .await
-                                .expect("clipboard wipe worker");
-                            match res {
-                                Ok(()) => {
-                                    p.clipboard_thumbs.borrow_mut().clear();
-                                    p.reload_clipboard();
-                                    p.show_notice("Clipboard history cleared".into());
-                                }
-                                Err(err) => p.show_notice(err),
-                            }
-                        });
-                    }
-                }
-                ClipboardEntry::CancelClear => {
-                    if !secondary {
-                        self.clipboard_confirm_clear.set(false);
-                        self.filter();
+                        self.finish_clipboard_prompt(false);
                     }
                 }
             }
@@ -3895,6 +9062,12 @@ impl Picker {
             };
             if let Some(action) = action {
                 self.handle_settings_action(action);
+            }
+            return;
+        }
+        if let Target::FilePrompt(item) = target {
+            if !secondary {
+                self.handle_file_prompt_action(item.action);
             }
             return;
         }
@@ -3912,6 +9085,7 @@ impl Picker {
                 } else {
                     let current = self.input.text();
                     self.push_back(current.as_str());
+                    self.motion.borrow_mut().kick_nav(1.0, self.animate.get());
                     self.set_input(path);
                 }
             } else {
@@ -3933,20 +9107,30 @@ impl Picker {
             Target::Mode(_)
             | Target::HomeEntry(_)
             | Target::CustomItem(_)
+            | Target::FilePrompt(_)
             | Target::Wifi(_)
             | Target::Bluetooth(_)
+            | Target::Notification(_)
+            | Target::NotificationPrompt(_)
             | Target::Clipboard(_)
             | Target::Settings(_) => unreachable!(),
         });
     }
 
     fn run_modal_dialog<T>(&self, f: impl FnOnce() -> T) -> T {
-        self.window.hide();
+        if self.windowed.get() {
+            let result = f();
+            self.input.grab_focus();
+            self.queue_dirty();
+            return result;
+        }
+        let win = self.current_window();
+        win.hide();
         if let Some(display) = gdk::Display::default() {
             display.sync();
         }
         let result = f();
-        self.window.show();
+        win.show();
         self.input.grab_focus();
         self.queue_dirty();
         result
@@ -3955,6 +9139,39 @@ impl Picker {
     fn set_busy(&self, message: Option<String>) {
         self.busy_message.replace(message);
         self.queue_dirty();
+    }
+
+    fn run_foreground_task<T: Send + 'static>(
+        self: &Rc<Self>,
+        status: &'static str,
+        task: impl FnOnce() -> Result<T, String> + Send + 'static,
+        finish: impl FnOnce(&Rc<Self>, Result<T, String>) + 'static,
+    ) {
+        if self.foreground_task_active.replace(true) {
+            return;
+        }
+        self.refresh();
+
+        let context = glib::MainContext::default();
+        let p = self.clone();
+        let reveal = context.spawn_local(async move {
+            glib::timeout_future(Duration::from_millis(500)).await;
+            p.foreground_loading.set(Some(status));
+            p.refresh();
+        });
+        let p = self.clone();
+        context.spawn_local(async move {
+            let result = gio::spawn_blocking(task)
+                .await
+                .unwrap_or_else(|_| Err("The operation could not complete.".into()));
+            reveal.abort();
+            p.foreground_loading.set(None);
+            p.foreground_task_active.set(false);
+            finish(&p, result);
+            if p.close_after_foreground_task.replace(false) {
+                p.request_close();
+            }
+        });
     }
 
     fn show_notice(&self, message: String) {
@@ -4000,16 +9217,52 @@ impl Picker {
         mutate: impl FnOnce(&mut AppConfig),
         notice: String,
     ) {
+        self.mutate_settings_config_then(mutate, notice, |_| {});
+    }
+
+    fn mutate_settings_config_then(
+        self: &Rc<Self>,
+        mutate: impl FnOnce(&mut AppConfig),
+        notice: String,
+        after_save: impl FnOnce(&Rc<Self>) + 'static,
+    ) {
         let mut next = self.config.borrow().clone();
         mutate(&mut next);
-        match self.apply_config(next) {
-            Ok(()) => {
-                self.filter();
-                self.show_notice(notice);
-            }
-            Err(err) => {
-                self.show_notice(err);
-            }
+        self.save_settings_config(next, notice, after_save);
+    }
+
+    fn save_settings_config(
+        self: &Rc<Self>,
+        next: AppConfig,
+        notice: String,
+        after_save: impl FnOnce(&Rc<Self>) + 'static,
+    ) {
+        let store = self.store.clone();
+        self.run_foreground_task(
+            "Saving settings…",
+            move || SavedConfig::write(&store, next),
+            move |p, result| match result {
+                Ok(saved) => {
+                    p.apply_saved_config(saved);
+                    p.filter();
+                    after_save(p);
+                    p.show_notice(notice);
+                }
+                Err(err) => {
+                    p.refresh();
+                    p.show_notice(err);
+                }
+            },
+        );
+    }
+
+    fn restore_settings_list(self: &Rc<Self>, first: usize, selected: Option<usize>) {
+        let mut menu = self.menu.borrow_mut();
+        if menu.uses_list() {
+            menu.scroll_list_to(first);
+            menu.selected = selected.filter(|&i| i < menu.visible().len());
+            drop(menu);
+            self.refresh();
         }
     }
 
@@ -4026,15 +9279,7 @@ impl Picker {
             return;
         }
         list.push(trimmed.to_owned());
-        match self.apply_config(next) {
-            Ok(()) => {
-                self.filter();
-                self.show_notice(format!("Added {trimmed} to {}", field.label()));
-            }
-            Err(err) => {
-                self.show_notice(err);
-            }
-        }
+        self.save_settings_config(next, format!("Added {trimmed} to {}", field.label()), |_| {});
     }
 
     fn handle_key_capture(
@@ -4125,6 +9370,13 @@ impl Picker {
                             "3D Loading: Off"
                         }
                     }
+                    AppearanceToggle::Blur => {
+                        if !self.config.borrow().appearance.blur {
+                            "Blur: On"
+                        } else {
+                            "Blur: Off"
+                        }
+                    }
                     AppearanceToggle::HighContrast => {
                         if !self.config.borrow().appearance.high_contrast {
                             "High Contrast: On"
@@ -4146,6 +9398,9 @@ impl Picker {
                         }
                         AppearanceToggle::Animation3d => {
                             cfg.appearance.animation_3d = !cfg.appearance.animation_3d;
+                        }
+                        AppearanceToggle::Blur => {
+                            cfg.appearance.blur = !cfg.appearance.blur;
                         }
                         AppearanceToggle::HighContrast => {
                             cfg.appearance.high_contrast = !cfg.appearance.high_contrast;
@@ -4185,66 +9440,13 @@ impl Picker {
                 let notice = format!("Theme set to {}", theme.name);
                 let mut next_colors = theme.colors;
                 next_colors.theme = Some(theme.id);
-                self.mutate_settings_config(
+                self.mutate_settings_config_then(
                     |cfg| cfg.colors = next_colors,
                     notice,
+                    move |p| p.restore_settings_list(saved_first, saved_selected),
                 );
-                let restore = {
-                    let mut menu = self.menu.borrow_mut();
-                    if menu.uses_list() {
-                        menu.scroll_list_to(saved_first);
-                        menu.selected = saved_selected.filter(|&i| i < menu.visible().len());
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if restore {
-                    self.refresh();
-                }
             }
-            SettingsAction::ImportThemeFile(path) => match self.store.import_theme_file(&path) {
-                Ok(ids) => {
-                    let mut next = self.config.borrow().clone();
-                    let mut display_names = Vec::with_capacity(ids.len());
-                    for (idx, id) in ids.iter().enumerate() {
-                        if let Some(theme) = self.store.find_theme(id) {
-                            display_names.push(theme.name.clone());
-                            if idx == 0 {
-                                next.colors = theme.colors;
-                                next.colors.theme = Some(theme.id);
-                            }
-                        } else {
-                            display_names.push(id.clone());
-                        }
-                    }
-                    match self.apply_config(next) {
-                        Ok(()) => {
-                            {
-                                let mut stack = self.settings_stack.borrow_mut();
-                                while matches!(stack.last(), Some(SettingsView::ThemeImport(_))) {
-                                    stack.pop();
-                                }
-                                if stack.is_empty() {
-                                    stack.push(SettingsView::Root);
-                                }
-                            }
-                            self.hover_position.set(None);
-                            self.scroll.borrow_mut().reset();
-                            self.back_stack.borrow_mut().clear();
-                            self.menu.borrow_mut().query.clear();
-                            self.set_input("");
-                            self.filter();
-                            self.show_notice(format!(
-                                "Installed theme: {}",
-                                display_names.join(", ")
-                            ));
-                        }
-                        Err(err) => self.show_notice(err),
-                    }
-                }
-                Err(err) => self.show_notice(err),
-            },
+            SettingsAction::ImportThemeFile(path) => self.import_theme(path),
             SettingsAction::PickColor(field) => {
                 self.open_color_picker(field);
             }
@@ -4414,26 +9616,36 @@ impl Picker {
                 let Some(name) = name else {
                     return;
                 };
+                let is_notifications = config::parse_builtin(&name) == Some(Mode::Notifications);
                 let inside_entry_view = matches!(
                     self.settings_stack.borrow().last(),
                     Some(SettingsView::MainMenuEntry(_))
                 );
-                self.mutate_settings_config(
+                self.mutate_settings_config_then(
                     |cfg| {
                         if index < cfg.main_menu.len() {
                             cfg.main_menu.remove(index);
+                            if is_notifications {
+                                cfg.notifications_removed = true;
+                            }
                         }
                     },
                     format!("Removed {name} from main menu"),
+                    move |p| {
+                        if inside_entry_view {
+                            p.pop_settings_view();
+                        }
+                    },
                 );
-                if inside_entry_view {
-                    self.pop_settings_view();
-                }
             }
             SettingsAction::AddMainMenuEntry(name) => {
+                let is_notifications = config::parse_builtin(&name) == Some(Mode::Notifications);
                 let msg = format!("Added {name} to main menu");
-                self.mutate_settings_config(
+                self.mutate_settings_config_then(
                     |cfg| {
+                        if is_notifications {
+                            cfg.notifications_removed = false;
+                        }
                         cfg.main_menu.push(config::MainMenuEntry {
                             name: name.clone(),
                             label: None,
@@ -4442,36 +9654,45 @@ impl Picker {
                         });
                     },
                     msg,
+                    |p| {
+                        p.pop_settings_view();
+                    },
                 );
-                self.pop_settings_view();
             }
-            SettingsAction::ImportMenuFile(path) => match self.store.import_menu_file(&path) {
-                Ok(names) => match self.store.load_config().and_then(|c| self.apply_config(c)) {
-                    Ok(()) => {
-                        {
-                            let mut stack = self.settings_stack.borrow_mut();
-                            while matches!(
-                                stack.last(),
-                                Some(SettingsView::MainMenuImport(_) | SettingsView::MainMenuAdd)
-                            ) {
-                                stack.pop();
-                            }
-                            if stack.is_empty() {
-                                stack.push(SettingsView::Root);
-                            }
-                        }
-                        self.hover_position.set(None);
-                        self.scroll.borrow_mut().reset();
-                        self.back_stack.borrow_mut().clear();
-                        self.menu.borrow_mut().query.clear();
-                        self.set_input("");
-                        self.filter();
-                        self.show_notice(format!("Installed menu: {}", names.join(", ")));
-                    }
-                    Err(err) => self.show_notice(err),
-                },
-                Err(err) => self.show_notice(err),
-            },
+            SettingsAction::ImportMenuFile(path) => self.import_menu(path),
+            SettingsAction::SetFileSort(sort) => {
+                let (saved_first, saved_selected) = {
+                    let menu = self.menu.borrow();
+                    (menu.first_visible, menu.selected)
+                };
+                self.mutate_settings_config_then(
+                    |cfg| cfg.files.sort = sort,
+                    format!("Sort files: {}", sort.label()),
+                    move |p| p.restore_settings_list(saved_first, saved_selected),
+                );
+            }
+            SettingsAction::ResetFilesSettings => {
+                self.mutate_settings_config(
+                    |cfg| cfg.files = config::FilesConfig::default(),
+                    "Files settings reset to defaults".into(),
+                );
+            }
+            SettingsAction::ToggleAppRenameMode => {
+                let next_mode = match self.config.borrow().apps.rename_mode {
+                    config::AppRenameMode::Alias => config::AppRenameMode::DesktopOverride,
+                    config::AppRenameMode::DesktopOverride => config::AppRenameMode::Alias,
+                };
+                self.mutate_settings_config(
+                    |cfg| cfg.apps.rename_mode = next_mode,
+                    format!("App rename mode: {}", next_mode.label()),
+                );
+            }
+            SettingsAction::ResetAppsSettings => {
+                self.mutate_settings_config(
+                    |cfg| cfg.apps = config::AppsConfig::default(),
+                    "Applications settings reset to defaults".into(),
+                );
+            }
             SettingsAction::ResetMainMenu => {
                 if matches!(
                     self.settings_stack.borrow().last(),
@@ -4480,26 +9701,126 @@ impl Picker {
                     self.settings_stack.borrow_mut().pop();
                 }
                 self.mutate_settings_config(
-                    |cfg| cfg.main_menu = config::default_main_menu(),
+                    |cfg| {
+                        cfg.main_menu = config::default_main_menu();
+                        cfg.notifications_removed = false;
+                    },
                     "Main menu reset to defaults".into(),
                 );
             }
             SettingsAction::ResetMemory => {
-                let result = self.history.borrow_mut().reset_in_place();
-                self.pop_settings_view();
-                match result {
-                    Ok(()) => self.show_notice("Usage memory reset".into()),
-                    Err(err) => self.show_notice(format!("Could not reset memory: {err}")),
-                }
+                let mut history = self.history.borrow().clone();
+                self.run_foreground_task(
+                    "Resetting usage memory…",
+                    move || {
+                        history
+                            .reset_in_place()
+                            .map_err(|err| format!("Could not reset memory: {err}"))?;
+                        Ok(history)
+                    },
+                    |p, result| {
+                        let notice = match result {
+                            Ok(history) => {
+                                p.history.replace(history);
+                                "Usage memory reset".into()
+                            }
+                            Err(err) => err,
+                        };
+                        if !p.pop_settings_view() {
+                            p.refresh();
+                        }
+                        p.show_notice(notice);
+                    },
+                );
             }
             SettingsAction::ResetAll => {
-                self.mutate_settings_config(
+                self.mutate_settings_config_then(
                     |cfg| *cfg = AppConfig::default(),
                     "All settings reset to defaults".into(),
+                    |p| {
+                        p.pop_settings_view();
+                    },
                 );
-                self.pop_settings_view();
             }
         }
+    }
+
+    fn import_theme(self: &Rc<Self>, path: PathBuf) {
+        let store = self.store.clone();
+        let mut next = self.config.borrow().clone();
+        self.run_foreground_task(
+            "Importing theme…",
+            move || {
+                let ids = store.import_theme_file(&path)?;
+                let mut display_names = Vec::with_capacity(ids.len());
+                for (idx, id) in ids.into_iter().enumerate() {
+                    if let Some(theme) = store.find_theme(&id) {
+                        display_names.push(theme.name);
+                        if idx == 0 {
+                            next.colors = theme.colors;
+                            next.colors.theme = Some(theme.id);
+                        }
+                    } else {
+                        display_names.push(id);
+                    }
+                }
+                let saved = SavedConfig::write(&store, next)?;
+                let notice = format!("Installed theme: {}", display_names.join(", "));
+                Ok((saved, notice))
+            },
+            |p, result| {
+                p.finish_settings_import(result, |view| matches!(view, SettingsView::ThemeImport(_)));
+            },
+        );
+    }
+
+    fn import_menu(self: &Rc<Self>, path: PathBuf) {
+        let store = self.store.clone();
+        self.run_foreground_task(
+            "Importing menu…",
+            move || {
+                let names = store.import_menu_file(&path)?;
+                let saved = SavedConfig::write(&store, store.load_config()?)?;
+                Ok((saved, format!("Installed menu: {}", names.join(", "))))
+            },
+            |p, result| {
+                p.finish_settings_import(result, |view| {
+                    matches!(view, SettingsView::MainMenuImport(_) | SettingsView::MainMenuAdd)
+                });
+            },
+        );
+    }
+
+    fn finish_settings_import(
+        self: &Rc<Self>,
+        result: Result<(SavedConfig, String), String>,
+        is_import_view: impl Fn(&SettingsView) -> bool,
+    ) {
+        let (saved, notice) = match result {
+            Ok(imported) => imported,
+            Err(err) => {
+                self.refresh();
+                self.show_notice(err);
+                return;
+            }
+        };
+        self.apply_saved_config(saved);
+        {
+            let mut stack = self.settings_stack.borrow_mut();
+            while stack.last().is_some_and(&is_import_view) {
+                stack.pop();
+            }
+            if stack.is_empty() {
+                stack.push(SettingsView::Root);
+            }
+        }
+        self.hover_position.set(None);
+        self.scroll.borrow_mut().reset();
+        self.back_stack.borrow_mut().clear();
+        self.menu.borrow_mut().query.clear();
+        self.set_input("");
+        self.filter();
+        self.show_notice(notice);
     }
 
     fn push_wifi_view(self: &Rc<Self>, view: WifiView) {
@@ -4537,11 +9858,9 @@ impl Picker {
     {
         let op_id = self.op_gen.get().wrapping_add(1);
         self.op_gen.set(op_id);
-        self.network_scanning.set(opts.spin);
+        self.network_loading.set(true);
         self.set_busy(Some(busy));
-        if opts.spin {
-            self.filter();
-        }
+        self.filter();
         let p = self.clone();
         glib::MainContext::default().spawn_local(async move {
             let result = gio::spawn_blocking(move || {
@@ -4554,7 +9873,7 @@ impl Picker {
             if p.op_gen.get() != op_id || p.menu.borrow().mode != Mode::Wifi {
                 return;
             }
-            p.network_scanning.set(false);
+            p.network_loading.set(false);
             p.set_busy(None);
             let (op_result, refreshed) = result;
             if let Ok(state) = refreshed {
@@ -4632,7 +9951,6 @@ impl Picker {
                     "Wi-Fi scan complete".into(),
                     WifiTaskOptions {
                         rescan_after: true,
-                        spin: true,
                         pop_to_root_on_success: true,
                         ..Default::default()
                     },
@@ -4759,11 +10077,16 @@ impl Picker {
         self.scroll.borrow_mut().reset();
         self.back_stack.borrow_mut().clear();
         self.menu.borrow_mut().query.clear();
+        if refresh_mac.is_some() {
+            self.network_loading.set(true);
+            self.set_busy(Some("Refreshing device details…".into()));
+        }
         self.set_input("");
         self.filter();
 
         if let Some(mac) = refresh_mac {
-            let op_id = self.op_gen.get();
+            let op_id = self.op_gen.get().wrapping_add(1);
+            self.op_gen.set(op_id);
             let p = self.clone();
             glib::MainContext::default().spawn_local(async move {
                 let updated = gio::spawn_blocking(move || bluetooth::refresh_device(&mac))
@@ -4772,6 +10095,8 @@ impl Picker {
                 if p.op_gen.get() != op_id || p.menu.borrow().mode != Mode::Bluetooth {
                     return;
                 }
+                p.network_loading.set(false);
+                p.set_busy(None);
                 if let Ok(Some(dev)) = updated {
                     if let Some(state) = p.bt_state.borrow_mut().as_mut() {
                         if let Some(existing) = state
@@ -4784,8 +10109,8 @@ impl Picker {
                             state.devices.push(dev);
                         }
                     }
-                    p.filter();
                 }
+                p.filter();
             });
         }
     }
@@ -4808,7 +10133,6 @@ impl Picker {
         self: &Rc<Self>,
         busy: String,
         success_notice: String,
-        spin: bool,
         pop_view_on_success: bool,
         pop_to_root_on_success: bool,
         task: F,
@@ -4817,11 +10141,9 @@ impl Picker {
     {
         let op_id = self.op_gen.get().wrapping_add(1);
         self.op_gen.set(op_id);
-        self.network_scanning.set(spin);
+        self.network_loading.set(true);
         self.set_busy(Some(busy));
-        if spin {
-            self.filter();
-        }
+        self.filter();
         let p = self.clone();
         glib::MainContext::default().spawn_local(async move {
             let result = gio::spawn_blocking(move || {
@@ -4834,7 +10156,7 @@ impl Picker {
             if p.op_gen.get() != op_id || p.menu.borrow().mode != Mode::Bluetooth {
                 return;
             }
-            p.network_scanning.set(false);
+            p.network_loading.set(false);
             p.set_busy(None);
             let (op_result, refreshed) = result;
             if let Ok(state) = refreshed {
@@ -4866,7 +10188,9 @@ impl Picker {
     fn run_bt_pair(self: &Rc<Self>, mac: String, name: String, connect_after: bool) {
         let op_id = self.op_gen.get().wrapping_add(1);
         self.op_gen.set(op_id);
+        self.network_loading.set(true);
         self.set_busy(Some(format!("Pairing with {name}…")));
+        self.filter();
 
         let (prompt_tx, prompt_rx) = std::sync::mpsc::channel::<PairPrompt>();
         let p_prompt = self.clone();
@@ -4955,6 +10279,7 @@ impl Picker {
             if p.op_gen.get() != op_id || p.menu.borrow().mode != Mode::Bluetooth {
                 return;
             }
+            p.network_loading.set(false);
             p.set_busy(None);
             let (op_result, refreshed) = result;
             if let Ok(state) = refreshed {
@@ -5008,7 +10333,7 @@ impl Picker {
                 } else {
                     "Bluetooth turned off"
                 };
-                self.run_bt_task(busy.into(), notice.into(), false, false, false, move || {
+                self.run_bt_task(busy.into(), notice.into(), false, false, move || {
                     bluetooth::set_power(enable)
                 });
             }
@@ -5016,7 +10341,6 @@ impl Picker {
                 self.run_bt_task(
                     "Scanning for Bluetooth devices…".into(),
                     "Bluetooth scan complete".into(),
-                    true,
                     false,
                     true,
                     || bluetooth::scan(6),
@@ -5033,7 +10357,6 @@ impl Picker {
                     notice.into(),
                     false,
                     false,
-                    false,
                     move || bluetooth::set_discoverable(enable),
                 );
             }
@@ -5046,7 +10369,6 @@ impl Picker {
                 self.run_bt_task(
                     "Updating pairable mode…".into(),
                     notice.into(),
-                    false,
                     false,
                     false,
                     move || bluetooth::set_pairable(enable),
@@ -5078,7 +10400,6 @@ impl Picker {
                     notice,
                     false,
                     false,
-                    false,
                     move || bluetooth::connect(&mac),
                 );
             }
@@ -5087,7 +10408,6 @@ impl Picker {
                 self.run_bt_task(
                     format!("Disconnecting {name}…"),
                     notice,
-                    false,
                     false,
                     false,
                     move || bluetooth::disconnect(&mac),
@@ -5103,7 +10423,6 @@ impl Picker {
                 self.run_bt_task(
                     "Disconnecting all devices…".into(),
                     "Disconnected all Bluetooth devices".into(),
-                    false,
                     false,
                     false,
                     move || bluetooth::disconnect_all(&devices),
@@ -5126,7 +10445,6 @@ impl Picker {
                     notice,
                     false,
                     false,
-                    false,
                     move || bluetooth::set_trusted(&mac, trusted),
                 );
             }
@@ -5139,7 +10457,6 @@ impl Picker {
                 self.run_bt_task(
                     format!("Updating {name}…"),
                     notice,
-                    false,
                     false,
                     false,
                     move || bluetooth::set_blocked(&mac, blocked),
@@ -5156,7 +10473,6 @@ impl Picker {
                 self.run_bt_task(
                     format!("Removing {name}…"),
                     notice,
-                    false,
                     true,
                     false,
                     move || bluetooth::remove(&mac),
@@ -5164,6 +10480,19 @@ impl Picker {
             }
         }
     }
+}
+
+fn rename_selection_end(name: &str, is_dir: bool) -> i32 {
+    if is_dir {
+        return -1;
+    }
+    if let Some(dot_byte) = name.rfind('.')
+        && dot_byte > 0
+        && dot_byte + 1 < name.len()
+    {
+        return name[..dot_byte].chars().count() as i32;
+    }
+    -1
 }
 
 fn number_from_keyval(keyval: gdk::keys::Key) -> Option<usize> {
@@ -5258,6 +10587,17 @@ fn clamp_rect(rect: cairo::RectangleInt, max_w: i32, max_h: i32) -> Option<cairo
     let x1 = (rect.x() + rect.width()).clamp(0, max_w);
     let y1 = (rect.y() + rect.height()).clamp(0, max_h);
     (x1 > x0 && y1 > y0).then(|| cairo::RectangleInt::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+fn point_in_rect((x, y): (f64, f64), rect: cairo::RectangleInt) -> bool {
+    if rect.width() <= 0 || rect.height() <= 0 {
+        return false;
+    }
+    let x0 = f64::from(rect.x());
+    let y0 = f64::from(rect.y());
+    let x1 = x0 + f64::from(rect.width());
+    let y1 = y0 + f64::from(rect.height());
+    x >= x0 && x <= x1 && y >= y0 && y <= y1
 }
 
 fn clip_rects_from_context(cr: &cairo::Context) -> Option<Vec<cairo::Rectangle>> {
@@ -5514,6 +10854,60 @@ mod tests {
     }
 
     #[test]
+    fn custom_menu_stack_handles_circle_submenus_and_inline_circles() {
+        let raw = r#"{
+            "title": "Status",
+            "items": [
+                {
+                    "label": "About",
+                    "left_click": {
+                        "circle": {
+                            "title": "About App",
+                            "size": 400,
+                            "text": "**ReCircles** Circle View"
+                        }
+                    }
+                }
+            ],
+            "submenus": {
+                "metrics": {
+                    "title": "Metrics",
+                    "layout": "circle",
+                    "size": "lg",
+                    "blocks": [
+                        { "type": "stat", "label": "CPU", "value": "12%" }
+                    ]
+                }
+            }
+        }"#;
+        let cfg: config::MenuConfig = serde_json::from_str(raw).unwrap();
+        assert!(cfg.validate().is_ok());
+        let mut active = ActiveCustomMenu::new("status".into(), cfg);
+        assert_eq!(active.current_layout(), config::MenuLayout::Ring);
+        assert!(active.current_circle_config().is_none());
+
+        active.push_submenu("metrics".into()).unwrap();
+        assert_eq!(active.current_layout(), config::MenuLayout::Circle);
+        assert_eq!(active.current_title(), "Metrics");
+        let circle = active.current_circle_config().unwrap();
+        assert_eq!(circle.diameter(), 460.0);
+        assert_eq!(circle.blocks.len(), 1);
+        assert!(active.pop_submenu());
+
+        let inline = active.current_items()[0]
+            .action(false)
+            .unwrap()
+            .inline_circle_submenu("About")
+            .unwrap();
+        active.push_inline_circle(inline);
+        assert_eq!(active.current_layout(), config::MenuLayout::Circle);
+        assert_eq!(active.current_title(), "About App");
+        assert_eq!(active.current_circle_config().unwrap().diameter(), 400.0);
+        assert!(active.pop_submenu());
+        assert_eq!(active.current_layout(), config::MenuLayout::Ring);
+    }
+
+    #[test]
     fn tick_dt_avoids_startup_jump_and_clamps_frame_stalls() {
         // Before the window is mapped, frame 0 starts cleanly at dt=0 regardless of map delay.
         let prev = Cell::new(None);
@@ -5708,5 +11102,539 @@ mod tests {
         drop(third_guard);
         assert!(!dir.join("instance.sock").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_selection_stages_multi_selects_converts_and_clears() {
+        let a = PathBuf::from("/tmp/recircles-sel/a.txt");
+        let b = PathBuf::from("/tmp/recircles-sel/b.txt");
+        let c = PathBuf::from("/tmp/recircles-sel/c.txt");
+
+        let mut sel = FileSelection::default();
+        assert!(sel.is_empty());
+        assert!(!sel.is_animated());
+        assert!(sel.badge().is_none());
+
+        // Staging a file for Copy activates animation and is idempotent on repeat press.
+        assert_eq!(sel.stage_item(FileMark::Copy, a.clone()), 1);
+        assert_eq!(sel.stage_item(FileMark::Copy, a.clone()), 1);
+        assert!(sel.is_animated());
+        assert_eq!(sel.mark_for(&a), Some(FileMark::Copy));
+        assert_eq!(sel.badge(), Some((FileMark::Copy, "Copy 1".into())));
+
+        // Pressing Copy on another file accumulates into a multi-file batch.
+        assert_eq!(sel.stage_item(FileMark::Copy, b.clone()), 2);
+        assert_eq!(sel.paths, vec![a.clone(), b.clone()]);
+        assert_eq!(sel.badge(), Some((FileMark::Copy, "Copy 2".into())));
+
+        // Switching op on an already-staged file converts the batch in place.
+        assert_eq!(sel.stage_item(FileMark::Cut, a.clone()), 2);
+        assert_eq!(sel.mark_for(&a), Some(FileMark::Cut));
+        assert_eq!(sel.mark_for(&b), Some(FileMark::Cut));
+        assert_eq!(sel.badge(), Some((FileMark::Cut, "Move 2".into())));
+
+        // Ctrl+A while already staging Copy/Cut/Delete preserves the active op and adds missing files.
+        assert_eq!(sel.select_all(vec![b.clone(), c.clone()]), 3);
+        assert_eq!(sel.mark_for(&c), Some(FileMark::Cut));
+        assert_eq!(sel.badge(), Some((FileMark::Cut, "Move 3".into())));
+
+        // Switching op on an UNSTAGED file starts a fresh batch with that file.
+        let d = PathBuf::from("/tmp/recircles-sel/d.txt");
+        assert_eq!(sel.stage_item(FileMark::Delete, d.clone()), 1);
+        assert_eq!(sel.mark_for(&a), None);
+        assert_eq!(sel.mark_for(&d), Some(FileMark::Delete));
+        assert!(sel.is_animated());
+
+        // Ctrl+Q clears everything cleanly.
+        assert!(sel.clear());
+        assert!(!sel.clear());
+        assert!(sel.is_empty());
+        assert!(!sel.is_animated());
+
+        // Ctrl+A on an empty selection enters neutral Selected state (not animated),
+        // then Ctrl+C / Ctrl+X / Ctrl+Delete converts the entire batch cleanly.
+        assert_eq!(sel.select_all(vec![a.clone(), b.clone()]), 2);
+        assert_eq!(sel.mark_for(&a), Some(FileMark::Selected));
+        assert!(!sel.is_animated());
+        assert_eq!(sel.badge(), Some((FileMark::Selected, "Selected 2".into())));
+
+        assert_eq!(sel.convert_selected(FileMark::Copy), Some(2));
+        assert_eq!(sel.mark_for(&a), Some(FileMark::Copy));
+        assert_eq!(sel.mark_for(&b), Some(FileMark::Copy));
+        assert!(sel.is_animated());
+        assert_eq!(sel.convert_selected(FileMark::Cut), None);
+
+        // Renaming a staged file keeps the staged selection updated with the new path.
+        let a_renamed = PathBuf::from("/tmp/recircles-sel/a_renamed.txt");
+        sel.replace_path(&a, a_renamed.clone());
+        assert_eq!(sel.mark_for(&a), None);
+        assert_eq!(sel.mark_for(&a_renamed), Some(FileMark::Copy));
+        assert_eq!(sel.paths, vec![a_renamed, b]);
+    }
+
+    #[test]
+    fn toggling_individual_files_preserves_the_action_until_selection_is_empty() {
+        let a = PathBuf::from("/tmp/recircles-sel/a.txt");
+        let b = PathBuf::from("/tmp/recircles-sel/b.txt");
+
+        let mut sel = FileSelection::default();
+        assert_eq!(sel.toggle_item(a.clone()), 1);
+        assert_eq!(sel.mark_for(&a), Some(FileMark::Selected));
+        assert_eq!(sel.select_all(vec![a.clone(), b.clone()]), 2);
+        assert_eq!(sel.toggle_item(a.clone()), 1);
+        assert_eq!(sel.mark_for(&a), None);
+        assert_eq!(sel.mark_for(&b), Some(FileMark::Selected));
+        assert_eq!(sel.convert_selected(FileMark::Copy), Some(1));
+
+        for op in [FileMark::Copy, FileMark::Cut, FileMark::Delete] {
+            let mut sel = FileSelection::default();
+            sel.stage_item(op, a.clone());
+
+            assert_eq!(sel.toggle_item(b.clone()), 2);
+            assert_eq!(sel.paths, vec![a.clone(), b.clone()]);
+            assert_eq!(sel.mark_for(&b), Some(op));
+
+            assert_eq!(sel.toggle_item(b.clone()), 1);
+            assert_eq!(sel.paths, vec![a.clone()]);
+            assert_eq!(sel.mark_for(&a), Some(op));
+            assert_eq!(sel.mark_for(&b), None);
+
+            assert_eq!(sel.toggle_item(a.clone()), 0);
+            assert!(sel.is_empty());
+            assert_eq!(sel.op, None);
+            assert_eq!(sel.toggle_item(a.clone()), 1);
+            assert_eq!(sel.mark_for(&a), Some(FileMark::Selected));
+        }
+    }
+
+    #[test]
+    fn rename_selection_end_selects_stem_for_files_and_full_name_for_folders_and_dotfiles() {
+        assert_eq!(rename_selection_end("report.pdf", false), 6);
+        assert_eq!(rename_selection_end("archive.tar.gz", false), 11);
+        assert_eq!(rename_selection_end("README", false), -1);
+        assert_eq!(rename_selection_end(".bashrc", false), -1);
+        assert_eq!(rename_selection_end("v1.0.folder", true), -1);
+        assert_eq!(rename_selection_end("žluťoučký.txt", false), 9);
+    }
+
+    #[test]
+    fn file_prompts_offer_three_clear_choices_with_cancel_first() {
+        let delete_one = ActiveFilePrompt::ConfirmDelete {
+            paths: vec![PathBuf::from("/tmp/demo/notes.txt")],
+            saved_query: "/tmp/demo/".into(),
+        };
+        assert_eq!(delete_one.title(), "Delete \"notes.txt\"?");
+        let items = delete_one.items();
+        assert_eq!(items.len(), 3);
+        let actions: Vec<FilePromptAction> = items
+            .iter()
+            .map(|t| match t {
+                Target::FilePrompt(p) => p.action,
+                _ => panic!("expected FilePrompt target"),
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                FilePromptAction::CancelDelete,
+                FilePromptAction::TrashDelete,
+                FilePromptAction::PermanentDelete,
+            ]
+        );
+
+        let conflict_dir = ActiveFilePrompt::PasteConflict {
+            kind: TransferKind::Copy,
+            sources: vec![PathBuf::from("/tmp/src/folder")],
+            dest_dir: PathBuf::from("/tmp/dst"),
+            conflicts: vec!["folder".into()],
+            has_dir_conflict: true,
+            saved_query: "/tmp/dst/".into(),
+        };
+        assert_eq!(conflict_dir.title(), "\"folder\" already exists");
+        let conflict_items = conflict_dir.items();
+        assert_eq!(conflict_items.len(), 3);
+        assert_eq!(conflict_items[0].label(), "Cancel");
+        assert_eq!(conflict_items[1].label(), "Rename (keep both)");
+        assert_eq!(conflict_items[2].label(), "Merge / Overwrite");
+
+        let conflict_file = ActiveFilePrompt::PasteConflict {
+            kind: TransferKind::Move,
+            sources: vec![
+                PathBuf::from("/tmp/src/a.txt"),
+                PathBuf::from("/tmp/src/b.txt"),
+            ],
+            dest_dir: PathBuf::from("/tmp/dst"),
+            conflicts: vec!["a.txt".into(), "b.txt".into()],
+            has_dir_conflict: false,
+            saved_query: "/tmp/dst/".into(),
+        };
+        assert_eq!(conflict_file.title(), "2 items already exist");
+        assert_eq!(conflict_file.items()[2].label(), "Overwrite");
+
+        let create_kind = ActiveFilePrompt::CreateEntryKind {
+            dir: PathBuf::from("/tmp/dst"),
+            name: "notes.txt".into(),
+            saved_query: "/tmp/dst/".into(),
+        };
+        assert_eq!(create_kind.title(), "Create \"notes.txt\" as…");
+        assert_eq!(create_kind.saved_query(), "/tmp/dst/");
+        let create_items = create_kind.items();
+        assert_eq!(create_items.len(), 3);
+        let create_actions: Vec<FilePromptAction> = create_items
+            .iter()
+            .map(|t| match t {
+                Target::FilePrompt(p) => p.action,
+                _ => panic!("expected FilePrompt target"),
+            })
+            .collect();
+        assert_eq!(
+            create_actions,
+            vec![
+                FilePromptAction::CreateFile,
+                FilePromptAction::CreateFolder,
+                FilePromptAction::CancelCreate,
+            ]
+        );
+    }
+
+    #[test]
+    fn file_drag_helpers_select_batch_or_single_and_encode_uris() {
+        let mut sel = FileSelection::default();
+        let a = PathBuf::from("/tmp/my folder/photo #1.png");
+        let b = PathBuf::from("/tmp/my folder/notes.txt");
+        let c = PathBuf::from("/tmp/other/doc.pdf");
+
+        // Empty selection drags only the clicked item.
+        assert_eq!(drag_paths_for_file(&sel, &a), vec![a.clone()]);
+
+        // Dragging an item inside a multi-selection drags the entire selection.
+        sel.select_all(vec![a.clone(), b.clone()]);
+        assert_eq!(drag_paths_for_file(&sel, &a), vec![a.clone(), b.clone()]);
+        // Dragging an unselected item drags only that item.
+        assert_eq!(drag_paths_for_file(&sel, &c), vec![c.clone()]);
+
+        // URIs percent-encode spaces and `#` cleanly; gnome-copied-files and plain text match.
+        let uris = paths_to_file_uris(&[a.clone(), b.clone()]);
+        assert_eq!(
+            uris,
+            vec![
+                "file:///tmp/my%20folder/photo%20%231.png".to_owned(),
+                "file:///tmp/my%20folder/notes.txt".to_owned(),
+            ]
+        );
+        assert_eq!(
+            gnome_copied_files_payload(&uris, false),
+            "copy\nfile:///tmp/my%20folder/photo%20%231.png\nfile:///tmp/my%20folder/notes.txt"
+        );
+        assert_eq!(
+            gnome_copied_files_payload(&uris, true),
+            "cut\nfile:///tmp/my%20folder/photo%20%231.png\nfile:///tmp/my%20folder/notes.txt"
+        );
+        assert_eq!(
+            plain_text_paths_payload(&[a, b]),
+            "/tmp/my folder/photo #1.png\n/tmp/my folder/notes.txt"
+        );
+    }
+
+    #[test]
+    fn notification_selection_toggles_selects_all_retains_and_clears() {
+        let make_item = |id| notifications::NotificationItem {
+            id,
+            revision: 1,
+            app: "App".into(),
+            summary: format!("Summary {id}"),
+            body: String::new(),
+            urgency: notifications::NotificationUrgency::Normal,
+            critical: false,
+            timestamp_ms: 0,
+            age_secs: 10,
+            active: false,
+            app_icon: String::new(),
+            desktop_entry: None,
+            icon_path: None,
+        };
+
+        let mut sel = NotificationSelection::default();
+        assert!(sel.is_empty());
+        assert!(sel.badge().is_none());
+        assert!(sel.idle_hint().is_none());
+
+        // Toggle marks then unmarks cleanly.
+        assert_eq!(sel.toggle(10), (true, 1));
+        assert_eq!(sel.mark_for(10), Some(FileMark::Delete));
+        assert_eq!(sel.badge(), Some((FileMark::Delete, "Delete 1".into())));
+        assert_eq!(
+            sel.idle_hint().as_deref(),
+            Some("1 notification marked for delete · Press Delete")
+        );
+
+        assert_eq!(sel.toggle(20), (true, 2));
+        assert_eq!(sel.badge(), Some((FileMark::Delete, "Delete 2".into())));
+        assert_eq!(
+            sel.idle_hint().as_deref(),
+            Some("2 notifications marked for delete · Press Delete")
+        );
+
+        assert_eq!(sel.toggle(10), (false, 1));
+        assert_eq!(sel.mark_for(10), None);
+        assert_eq!(sel.mark_for(20), Some(FileMark::Delete));
+
+        // select_all preserves order and deduplicates existing IDs.
+        assert_eq!(sel.select_all(vec![10, 20, 30]), 3);
+        assert_eq!(sel.ids, vec![20, 10, 30]);
+
+        // retain_existing drops dismissed IDs while keeping remaining ones.
+        sel.retain_existing(&[make_item(20), make_item(30)]);
+        assert_eq!(sel.ids, vec![20, 30]);
+
+        // remove_ids removes deleted batch entries.
+        sel.remove_ids(&[20]);
+        assert_eq!(sel.ids, vec![30]);
+
+        assert!(sel.clear());
+        assert!(!sel.clear());
+        assert!(sel.is_empty());
+    }
+
+    #[test]
+    fn notification_prompt_asks_are_you_sure_with_cancel_first() {
+        let prompt = ActiveNotificationPrompt {
+            ids: vec![1, 2, 3],
+            saved_query: "discord".into(),
+        };
+        assert_eq!(prompt.title(), "Are you sure?");
+        assert_eq!(prompt.idle_message(), "Delete 3 notifications?");
+        let items = prompt.items();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].label(), "Cancel");
+        assert_eq!(items[1].label(), "Delete 3 notifications");
+        match (&items[0], &items[1]) {
+            (Target::NotificationPrompt(cancel), Target::NotificationPrompt(confirm)) => {
+                assert_eq!(cancel.action, NotificationPromptAction::CancelDelete);
+                assert_eq!(confirm.action, NotificationPromptAction::ConfirmDelete);
+            }
+            _ => panic!("expected NotificationPrompt targets"),
+        }
+    }
+
+    #[test]
+    fn clipboard_batch_prompt_puts_cancel_before_counted_delete_action() {
+        let prompt = ActiveClipboardPrompt {
+            edit: ClipboardEdit::Delete(vec!["17".into(), "42".into()]),
+            saved_query: "search".into(),
+        };
+        let (title, message, choices) = prompt.content();
+        assert_eq!(title, "Are you sure?");
+        assert_eq!(message, "Delete 2 clipboard entries?");
+        assert!(matches!(
+            choices.as_slice(),
+            [
+                Target::Clipboard(ClipboardEntry::CancelDelete),
+                Target::Clipboard(ClipboardEntry::ConfirmDelete { label })
+            ] if label == "Delete 2 entries"
+        ));
+        assert!(
+            choices
+                .iter()
+                .all(|target| clipboard_target_id(target).is_none())
+        );
+    }
+
+    #[test]
+    fn password_prompt_snapshots_stay_masked_even_after_reveal_toggle() {
+        let dummy_pw = "Dummy-WiFi-Secret-héllo!42";
+        let mut prompt = ActiveInputPrompt {
+            title: "HomeNet".into(),
+            placeholder: "Wi-Fi password…".into(),
+            text: dummy_pw.into(),
+            error: None,
+            password: true,
+            reveal_password: false,
+            allow_empty: false,
+            selected_button: None,
+            pressed_button: None,
+            saved_query: String::new(),
+            color: None,
+            callback: InputCallback::WifiPassword {
+                ssid: "HomeNet".into(),
+                saved_uuid: None,
+            },
+        };
+
+        let expected_chars = dummy_pw.chars().count();
+        let expected_masked = "•".repeat(expected_chars);
+
+        let hidden_snap = sanitize_input_snapshot(prompt.to_input_state(
+            expected_chars,
+            Some((2, 6)),
+            true,
+            (0.5, 0.7, 1.0),
+        ));
+        assert!(hidden_snap.password);
+        assert!(!hidden_snap.reveal_password);
+        assert_eq!(hidden_snap.text, expected_masked);
+        assert!(!hidden_snap.text.contains(dummy_pw));
+        assert!(!hidden_snap.text.contains("Secret"));
+        assert_eq!(hidden_snap.cursor, expected_chars);
+        assert_eq!(hidden_snap.selection, Some((2, 6)));
+
+        // Toggle the reveal button: live state reveals while typing, saved snapshot stays masked.
+        prompt.reveal_password = true;
+        let live_state = prompt.to_input_state(expected_chars, None, true, (0.5, 0.7, 1.0));
+        assert!(live_state.reveal_password);
+        assert_eq!(live_state.text, dummy_pw);
+
+        let retained_snap = sanitize_input_snapshot(live_state);
+        assert!(retained_snap.password);
+        assert!(!retained_snap.reveal_password);
+        assert_eq!(retained_snap.text, expected_masked);
+        assert!(!retained_snap.text.contains(dummy_pw));
+        assert!(!retained_snap.text.contains("Dummy"));
+        assert_eq!(retained_snap.cursor, expected_chars);
+    }
+
+    #[test]
+    fn password_prompt_clears_sensitive_input_on_submit_and_cancellation() {
+        let dummy_pw = "Dummy-Cancel-Submit-99!";
+
+        // Cancellation clears text and reveal flag while retaining only masked snapshot.
+        let mut cancel_prompt = ActiveInputPrompt {
+            title: "Cafe".into(),
+            placeholder: "Wi-Fi password…".into(),
+            text: dummy_pw.into(),
+            error: None,
+            password: true,
+            reveal_password: true,
+            allow_empty: false,
+            selected_button: Some(1),
+            pressed_button: None,
+            saved_query: "ca".into(),
+            color: None,
+            callback: InputCallback::WifiPassword {
+                ssid: "Cafe".into(),
+                saved_uuid: Some("uuid-cafe".into()),
+            },
+        };
+        let snap_before_cancel = sanitize_input_snapshot(cancel_prompt.to_input_state(
+            dummy_pw.chars().count(),
+            None,
+            false,
+            (0.4, 0.8, 0.6),
+        ));
+        assert_eq!(snap_before_cancel.text, "•".repeat(dummy_pw.chars().count()));
+        assert!(!snap_before_cancel.reveal_password);
+        assert!(!snap_before_cancel.text.contains(dummy_pw));
+
+        cancel_prompt.clear_sensitive();
+        assert!(cancel_prompt.text.is_empty());
+        assert!(!cancel_prompt.reveal_password);
+
+        // Submit extracts saved query & callback and clears sensitive text on the prompt.
+        let mut submit_prompt = ActiveInputPrompt {
+            title: "Office".into(),
+            placeholder: "Wi-Fi password…".into(),
+            text: dummy_pw.into(),
+            error: None,
+            password: true,
+            reveal_password: true,
+            allow_empty: false,
+            selected_button: Some(0),
+            pressed_button: None,
+            saved_query: "off".into(),
+            color: None,
+            callback: InputCallback::WifiPassword {
+                ssid: "Office".into(),
+                saved_uuid: None,
+            },
+        };
+        let snap_before_submit = sanitize_input_snapshot(submit_prompt.to_input_state(
+            dummy_pw.chars().count(),
+            None,
+            false,
+            (0.4, 0.8, 0.6),
+        ));
+        assert_eq!(snap_before_submit.text, "•".repeat(dummy_pw.chars().count()));
+        assert!(!snap_before_submit.reveal_password);
+        assert!(!snap_before_submit.text.contains(dummy_pw));
+
+        submit_prompt.clear_sensitive();
+        assert!(submit_prompt.text.is_empty());
+        assert!(!submit_prompt.reveal_password);
+        let (saved_query, callback, was_password) = submit_prompt.finish_and_clear_sensitive();
+        assert_eq!(saved_query, "off");
+        assert!(was_password);
+        assert!(matches!(
+            callback,
+            InputCallback::WifiPassword { ref ssid, saved_uuid: None } if ssid == "Office"
+        ));
+    }
+
+    #[test]
+    fn hidden_wifi_prompt_transition_enables_password_masking_and_clears_ssid() {
+        let dummy_pw = "Hidden-Dummy-Key!77";
+        let mut prompt = ActiveInputPrompt {
+            title: "Hidden Wi-Fi".into(),
+            placeholder: "Enter hidden network SSID…".into(),
+            text: "GhostLab".into(),
+            error: None,
+            password: false,
+            reveal_password: false,
+            allow_empty: false,
+            selected_button: Some(0),
+            pressed_button: Some(0),
+            saved_query: String::new(),
+            color: None,
+            callback: InputCallback::WifiHiddenSsid,
+        };
+
+        prompt.transition_to_hidden_password("GhostLab".into());
+        assert_eq!(prompt.title, "GhostLab Password");
+        assert!(prompt.text.is_empty());
+        assert!(prompt.password);
+        assert!(!prompt.reveal_password);
+        assert!(prompt.allow_empty);
+        assert!(matches!(
+            prompt.callback,
+            InputCallback::WifiHiddenPassword { ref ssid } if ssid == "GhostLab"
+        ));
+
+        prompt.text = dummy_pw.into();
+        prompt.reveal_password = true;
+        let snap = sanitize_input_snapshot(prompt.to_input_state(
+            dummy_pw.chars().count(),
+            None,
+            true,
+            (0.2, 0.6, 0.9),
+        ));
+        assert_eq!(snap.text, "•".repeat(dummy_pw.chars().count()));
+        assert!(!snap.reveal_password);
+        assert!(!snap.text.contains(dummy_pw));
+
+        prompt.clear_sensitive();
+        assert!(prompt.text.is_empty());
+        assert!(!prompt.reveal_password);
+    }
+
+    #[test]
+    fn non_password_prompt_snapshots_preserve_text() {
+        let prompt = ActiveInputPrompt {
+            title: "Rename".into(),
+            placeholder: String::new(),
+            text: "notes.txt".into(),
+            error: None,
+            password: false,
+            reveal_password: false,
+            allow_empty: false,
+            selected_button: None,
+            pressed_button: None,
+            saved_query: String::new(),
+            color: None,
+            callback: InputCallback::BluetoothAlias,
+        };
+        let snap = sanitize_input_snapshot(prompt.to_input_state(5, Some((0, 5)), true, (1.0, 1.0, 1.0)));
+        assert!(!snap.password);
+        assert_eq!(snap.text, "notes.txt");
+        assert_eq!(snap.cursor, 5);
+        assert_eq!(snap.selection, Some((0, 5)));
     }
 }

@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct History {
     directory: PathBuf,
     apps: BTreeMap<OsString, u64>,
+    app_recency: BTreeMap<OsString, u64>,
     paths: BTreeMap<OsString, u64>,
     path_recency: BTreeMap<OsString, u64>,
 }
@@ -37,6 +38,7 @@ impl History {
     pub fn reset_in_place(&mut self) -> io::Result<()> {
         Self::reset_dir(&self.directory)?;
         self.apps.clear();
+        self.app_recency.clear();
         self.paths.clear();
         self.path_recency.clear();
         Ok(())
@@ -79,6 +81,7 @@ impl History {
         let mut history = Self {
             directory,
             apps: BTreeMap::new(),
+            app_recency: BTreeMap::new(),
             paths: BTreeMap::new(),
             path_recency: BTreeMap::new(),
         };
@@ -104,6 +107,13 @@ impl History {
                 b'a' => {
                     history.apps.insert(OsString::from_vec(key.to_vec()), value);
                 }
+                b'R' => {
+                    let entry = history
+                        .app_recency
+                        .entry(OsString::from_vec(key.to_vec()))
+                        .or_default();
+                    *entry = (*entry).max(value);
+                }
                 b'p' => {
                     history.paths.insert(OsString::from_vec(key.to_vec()), value);
                 }
@@ -122,6 +132,10 @@ impl History {
 
     pub fn app_count(&self, id: &str) -> u64 {
         self.apps.get(OsStr::new(id)).copied().unwrap_or(0)
+    }
+
+    pub fn app_recency(&self, id: &str) -> u64 {
+        self.app_recency.get(OsStr::new(id)).copied().unwrap_or(0)
     }
 
     pub fn record_app(&mut self, id: &str) -> io::Result<()> {
@@ -154,16 +168,19 @@ impl History {
         let lock = Self::writable_options().open(self.directory.join("usage.lock"))?;
         lock.lock()?;
         let mut latest = Self::from_dir(self.directory.clone())?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         if app {
             let count = latest.apps.entry(key.to_owned()).or_default();
             *count = count.saturating_add(1);
+            let max_prev = latest.app_recency.values().copied().max().unwrap_or(0);
+            let seq = now_ms.max(max_prev.saturating_add(1));
+            latest.app_recency.insert(key.to_owned(), seq);
         } else {
             let count = latest.paths.entry(key.to_owned()).or_default();
             *count = count.saturating_add(1);
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
             let max_prev = latest.path_recency.values().copied().max().unwrap_or(0);
             let seq = now_ms.max(max_prev.saturating_add(1));
             latest.path_recency.insert(key.to_owned(), seq);
@@ -173,6 +190,7 @@ impl History {
         let mut writer = BufWriter::new(Self::writable_options().truncate(true).open(&pending)?);
         for (kind, table) in [
             ('a', &latest.apps),
+            ('R', &latest.app_recency),
             ('p', &latest.paths),
             ('r', &latest.path_recency),
         ] {
@@ -231,11 +249,14 @@ mod tests {
 
         let mut active = History::from_dir(dir.clone()).unwrap();
         active.record_app("app.desktop").unwrap();
+        active.record_app("other.desktop").unwrap();
         active.record_path(path).unwrap();
         assert_eq!(active.app_count("app.desktop"), 1);
+        assert!(active.app_recency("other.desktop") > active.app_recency("app.desktop"));
         assert_eq!(active.path_count(path), 1);
         active.reset_in_place().unwrap();
         assert_eq!(active.app_count("app.desktop"), 0);
+        assert_eq!(active.app_recency("other.desktop"), 0);
         assert_eq!(active.path_count(path), 0);
         assert!(!dir.exists());
     }

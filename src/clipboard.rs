@@ -24,27 +24,24 @@ pub struct ClipboardItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClipboardEntry {
     Item(ClipboardItem),
-    ClearHistory,
-    ConfirmClear,
-    CancelClear,
+    ConfirmDelete { label: String },
+    CancelDelete,
 }
 
 impl ClipboardEntry {
     pub fn label(&self) -> &str {
         match self {
             Self::Item(item) => &item.label,
-            Self::ClearHistory => "Clear Clipboard History",
-            Self::ConfirmClear => "Clear All",
-            Self::CancelClear => "Cancel",
+            Self::ConfirmDelete { label } => label,
+            Self::CancelDelete => "Cancel",
         }
     }
 
     pub fn detail(&self) -> &str {
         match self {
             Self::Item(item) => &item.detail,
-            Self::ClearHistory => "Delete all saved clipboard entries",
-            Self::ConfirmClear => "Permanently wipe cliphist history",
-            Self::CancelClear => "Keep clipboard history",
+            Self::ConfirmDelete { .. } => "Permanently remove the selected clipboard entries",
+            Self::CancelDelete => "Keep clipboard history",
         }
     }
 
@@ -87,18 +84,7 @@ impl ClipboardEntry {
                         || kind_tag.contains(t)
                 })
             }
-            Self::ClearHistory => {
-                let hay = "clear clipboard history wipe delete";
-                terms.iter().all(|t| hay.contains(t))
-            }
-            Self::ConfirmClear => {
-                let hay = "clear all confirm";
-                terms.iter().all(|t| hay.contains(t))
-            }
-            Self::CancelClear => {
-                let hay = "cancel back";
-                terms.iter().all(|t| hay.contains(t))
-            }
+            Self::ConfirmDelete { .. } | Self::CancelDelete => false,
         }
     }
 }
@@ -270,7 +256,19 @@ pub fn thumbnail_from_bytes(bytes: &[u8], max_size: i32) -> Option<Pixbuf> {
 
 pub fn copy_to_clipboard(id: &str) -> Result<(), String> {
     let data = decode_bytes(id)?;
-    let mut child = Command::new("wl-copy")
+    copy_bytes(&data, None)
+}
+
+pub fn copy_text(text: &str) -> Result<(), String> {
+    copy_bytes(text.as_bytes(), Some("text/plain;charset=utf-8"))
+}
+
+fn copy_bytes(data: &[u8], mime_type: Option<&str>) -> Result<(), String> {
+    let mut command = Command::new("wl-copy");
+    if let Some(mime_type) = mime_type {
+        command.args(["--type", mime_type]);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -284,7 +282,7 @@ pub fn copy_to_clipboard(id: &str) -> Result<(), String> {
         })?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(&data)
+            .write_all(data)
             .map_err(|err| format!("Could not write to wl-copy: {err}"))?;
     }
     let status = child
@@ -296,7 +294,11 @@ pub fn copy_to_clipboard(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn delete_entry(id: &str) -> Result<(), String> {
+pub fn delete_entries(ids: &[String]) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let lines = ids.join("\t\n") + "\t\n";
     let mut child = Command::new("cliphist")
         .arg("delete")
         .stdin(Stdio::piped())
@@ -304,12 +306,11 @@ pub fn delete_entry(id: &str) -> Result<(), String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| format!("Could not run cliphist delete: {err}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let line = format!("{id}\t\n");
-        stdin
-            .write_all(line.as_bytes())
-            .map_err(|err| format!("Could not send entry id to cliphist delete: {err}"))?;
-    }
+    let write_result = child
+        .stdin
+        .take()
+        .expect("piped cliphist stdin")
+        .write_all(lines.as_bytes());
     let output = child
         .wait_with_output()
         .map_err(|err| format!("cliphist delete failed: {err}"))?;
@@ -322,21 +323,7 @@ pub fn delete_entry(id: &str) -> Result<(), String> {
             format!("cliphist delete failed: {msg}")
         });
     }
-    Ok(())
-}
-
-pub fn clear_history() -> Result<(), String> {
-    let status = Command::new("cliphist")
-        .arg("wipe")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|err| format!("Could not run cliphist wipe: {err}"))?;
-    if !status.success() {
-        return Err(format!("cliphist wipe failed ({status})"));
-    }
-    Ok(())
+    write_result.map_err(|err| format!("Could not send entry IDs to cliphist delete: {err}"))
 }
 
 #[cfg(test)]

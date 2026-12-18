@@ -1,6 +1,6 @@
 [package]
 name = "recircles"
-version = "1.1.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.89"
 description = "A radial file picker, application launcher and window switcher for Wayland"
@@ -10,8 +10,13 @@ license = "GPL-3.0-only"
 gtk = "0.18"
 gtk-layer-shell = { version = "0.8", features = ["v0_6"] }
 pangocairo = "0.18"
+reko-lib = { git = "https://github.com/RekoSK/ReLib", rev = "013d27c603480bdeb32777799187f6114cf909fa", features = ["notification-history", "snake-progress"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wayland-client = { version = "0.31", features = ["system"] }
-wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

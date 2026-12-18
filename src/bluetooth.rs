@@ -570,6 +570,180 @@ fn build_device_items(state: &BluetoothState, mac: &str, fallback_name: &str) ->
 }
 
 pub fn load_state() -> Result<BluetoothState, String> {
+    if let Ok(state) = load_state_bluez_dbus() {
+        return Ok(state);
+    }
+    load_state_cli()
+}
+
+fn load_state_bluez_dbus() -> Result<BluetoothState, String> {
+    let conn = gtk::gio::bus_get_sync(gtk::gio::BusType::System, gtk::gio::Cancellable::NONE)
+        .map_err(|e| e.to_string())?;
+    let reply_ty = gtk::glib::VariantTy::new("(a{oa{sa{sv}}})").map_err(|e| e.to_string())?;
+    let reply = conn
+        .call_sync(
+            Some("org.bluez"),
+            "/",
+            "org.freedesktop.DBus.ObjectManager",
+            "GetManagedObjects",
+            None,
+            Some(reply_ty),
+            gtk::gio::DBusCallFlags::NONE,
+            2000,
+            gtk::gio::Cancellable::NONE,
+        )
+        .map_err(|e| e.to_string())?;
+
+    let objects = reply.child_value(0);
+    let mut adapters: Vec<(String, AdapterState)> = Vec::new();
+    let mut raw_devices: Vec<(String, String, BluetoothDevice)> = Vec::new();
+    let mut batteries: HashMap<String, u8> = HashMap::new();
+
+    for i in 0..objects.n_children() {
+        let entry = objects.child_value(i);
+        let Some(obj_path) = entry.child_value(0).str().map(str::to_owned) else {
+            continue;
+        };
+        let ifaces = entry.child_value(1);
+        for j in 0..ifaces.n_children() {
+            let iface_entry = ifaces.child_value(j);
+            let iface_val = iface_entry.child_value(0);
+            let Some(iface) = iface_val.str() else {
+                continue;
+            };
+            let Some(props) = iface_entry
+                .child_value(1)
+                .get::<HashMap<String, gtk::glib::Variant>>()
+            else {
+                continue;
+            };
+            match iface {
+                "org.bluez.Adapter1" => {
+                    let alias = props
+                        .get("Alias")
+                        .or_else(|| props.get("Name"))
+                        .and_then(|v| v.str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let powered = props
+                        .get("Powered")
+                        .and_then(|v| v.get::<bool>())
+                        .unwrap_or(false);
+                    let discoverable = props
+                        .get("Discoverable")
+                        .and_then(|v| v.get::<bool>())
+                        .unwrap_or(false);
+                    let pairable = props
+                        .get("Pairable")
+                        .and_then(|v| v.get::<bool>())
+                        .unwrap_or(false);
+                    let discovering = props
+                        .get("Discovering")
+                        .and_then(|v| v.get::<bool>())
+                        .unwrap_or(false);
+                    adapters.push((
+                        obj_path.clone(),
+                        AdapterState {
+                            available: true,
+                            powered,
+                            discoverable,
+                            pairable,
+                            discovering,
+                            alias,
+                        },
+                    ));
+                }
+                "org.bluez.Device1" => {
+                    let Some(mac) = props
+                        .get("Address")
+                        .and_then(|v| v.str())
+                        .map(str::to_ascii_uppercase)
+                    else {
+                        continue;
+                    };
+                    let adapter_path = props
+                        .get("Adapter")
+                        .and_then(|v| v.str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let name = props
+                        .get("Alias")
+                        .or_else(|| props.get("Name"))
+                        .and_then(|v| v.str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let icon = props
+                        .get("Icon")
+                        .and_then(|v| v.str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let paired = props
+                        .get("Paired")
+                        .and_then(|v| v.get::<bool>())
+                        .unwrap_or(false);
+                    let trusted = props
+                        .get("Trusted")
+                        .and_then(|v| v.get::<bool>())
+                        .unwrap_or(false);
+                    let blocked = props
+                        .get("Blocked")
+                        .and_then(|v| v.get::<bool>())
+                        .unwrap_or(false);
+                    let connected = props
+                        .get("Connected")
+                        .and_then(|v| v.get::<bool>())
+                        .unwrap_or(false);
+                    raw_devices.push((
+                        obj_path.clone(),
+                        adapter_path,
+                        BluetoothDevice {
+                            mac,
+                            name,
+                            icon,
+                            paired,
+                            trusted,
+                            blocked,
+                            connected,
+                            battery: None,
+                        },
+                    ));
+                }
+                "org.bluez.Battery1" => {
+                    if let Some(pct) = props.get("Percentage").and_then(|v| v.get::<u8>()) {
+                        batteries.insert(obj_path.clone(), pct.min(100));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if adapters.is_empty() {
+        return Ok(BluetoothState {
+            adapter: AdapterState::default(),
+            devices: Vec::new(),
+        });
+    }
+    adapters.sort_by(|a, b| a.0.cmp(&b.0));
+    let selected_idx = adapters
+        .iter()
+        .position(|(_, st)| st.powered)
+        .unwrap_or(0);
+    let (adapter_path, adapter) = adapters.swap_remove(selected_idx);
+
+    let mut devices: Vec<BluetoothDevice> = raw_devices
+        .into_iter()
+        .filter(|(_, parent, _)| parent.is_empty() || *parent == adapter_path)
+        .map(|(obj_path, _, mut dev)| {
+            dev.battery = batteries.get(&obj_path).copied();
+            dev
+        })
+        .collect();
+    sort_devices(&mut devices);
+    Ok(BluetoothState { adapter, devices })
+}
+
+fn load_state_cli() -> Result<BluetoothState, String> {
     let show_out = match run_bluetoothctl(&["show"]) {
         Ok(out) => out,
         Err(err) if err.to_ascii_lowercase().contains("no default controller") => {

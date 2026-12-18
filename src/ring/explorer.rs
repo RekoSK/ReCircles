@@ -7,20 +7,49 @@ use crate::motion::Sector;
 use crate::settings::SliderField;
 use gtk::cairo::LinearGradient;
 
-const CELL_W: f64 = 142.0;
-const CELL_H: f64 = 110.0;
-const LEFT: f64 = 16.0;
+pub(super) const CELL_W: f64 = 142.0;
+pub(super) const CELL_H: f64 = 110.0;
+pub(super) const LEFT: f64 = 16.0;
 const RIGHT_PAD: f64 = 18.0;
-const WIDTH: f64 = LEFT + GRID_COLUMNS as f64 * CELL_W + RIGHT_PAD;
-const GRID_H: f64 = CELL_H * GRID_ROWS as f64;
+pub(super) const WIDTH: f64 = LEFT + GRID_COLUMNS as f64 * CELL_W + RIGHT_PAD;
+pub(super) const GRID_H: f64 = CELL_H * GRID_ROWS as f64;
 const HEADER_PLAIN: f64 = 48.0;
 const HEADER_QUERY: f64 = 80.0;
-const FOOTER: f64 = 34.0;
+pub(super) const BUBBLE_HEADER_EXTRA: f64 = PROGRESS_BUBBLE_H + 6.0;
+pub(super) const FOOTER: f64 = 34.0;
 const BOX_RADIUS: f64 = 20.0;
 
-const LIST_W: f64 = 368.0;
-const LIST_ROW_H: f64 = 42.0;
-const LIST_FOOTER: f64 = 10.0;
+pub const WINDOW_DEFAULT_W: f64 = WIDTH;
+pub const WINDOW_DEFAULT_H: f64 = 468.0;
+pub const WINDOW_MIN_W: f64 = 340.0;
+pub const WINDOW_MIN_H: f64 = 300.0;
+
+#[cfg(test)]
+pub fn windowed_grid_dimensions(size: (f64, f64), ui_scale: f64) -> (usize, usize) {
+    windowed_grid_dimensions_with_bubble(size, ui_scale, false)
+}
+
+pub fn windowed_grid_dimensions_with_bubble(
+    size: (f64, f64),
+    ui_scale: f64,
+    has_bubble: bool,
+) -> (usize, usize) {
+    let scale = if ui_scale.is_finite() {
+        ui_scale.clamp(0.6, 2.0)
+    } else {
+        1.0
+    };
+    let logical_w = (size.0 / scale).max(WINDOW_MIN_W);
+    let logical_h = (size.1 / scale).max(WINDOW_MIN_H);
+    let header_h = HEADER_QUERY + if has_bubble { BUBBLE_HEADER_EXTRA } else { 0.0 };
+    let cols = (((logical_w - LEFT - RIGHT_PAD) / CELL_W).floor() as usize).max(2);
+    let rows = (((logical_h - header_h - FOOTER) / CELL_H).floor() as usize).max(2);
+    (cols, rows)
+}
+
+pub(super) const LIST_W: f64 = 368.0;
+pub(super) const LIST_ROW_H: f64 = 42.0;
+pub(super) const LIST_FOOTER: f64 = 10.0;
 
 const INPUT_W: f64 = 388.0;
 pub const INPUT_H: f64 = 172.0;
@@ -29,16 +58,16 @@ pub const COLOR_INPUT_H: f64 = 378.0;
 const INPUT_HEADER: f64 = 46.0;
 const INPUT_FOOTER: f64 = 54.0;
 
-fn lerp(a: f64, b: f64, t: f64) -> f64 {
+pub(super) fn lerp(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
 }
 
-fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+pub(super) fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-fn rubberband(offset: f64, dim: f64, coeff: f64) -> f64 {
+pub(super) fn rubberband(offset: f64, dim: f64, coeff: f64) -> f64 {
     if offset == 0.0 || dim <= 0.0 {
         return 0.0;
     }
@@ -49,27 +78,36 @@ fn rubberband(offset: f64, dim: f64, coeff: f64) -> f64 {
 
 #[derive(Clone, Copy)]
 pub struct Bounds {
-    cx: f64,
-    cy: f64,
-    scale: f64,
-    width: f64,
-    height: f64,
-    radius: f64,
-    hole: f64,
-    header: f64,
-    footer: f64,
+    pub(super) cx: f64,
+    pub(super) cy: f64,
+    pub(super) scale: f64,
+    pub(super) settled_scale: f64,
+    pub(super) width: f64,
+    pub(super) height: f64,
+    pub(super) radius: f64,
+    pub(super) hole: f64,
+    pub(super) header: f64,
+    pub(super) footer: f64,
     list_rows: f64,
     list_rows_settled: bool,
-    t: f64,
-    box_t: f64,
-    list_t: f64,
-    input_t: f64,
+    pub(super) circle_diameter_settled: bool,
+    pub(super) t: f64,
+    pub(super) box_t: f64,
+    pub(super) list_t: f64,
+    pub(super) input_t: f64,
+    pub(super) circle_t: f64,
+    pub(super) windowed: bool,
+    pub(super) shell_handled: bool,
+    pub(super) has_inline_bubble: bool,
+    pub(super) has_floating_bubble: bool,
+    pub(super) grid_cols: usize,
+    pub(super) grid_rows: usize,
 }
 
 impl Bounds {
     #[cfg(test)]
     pub fn new(size: (f64, f64), anchor: (f64, f64), has_query: bool, motion: &Motion) -> Self {
-        Self::new_scaled_with_input_height(size, anchor, has_query, motion, INPUT_H, 1.0)
+        Self::new_scaled_with_options(size, anchor, has_query, motion, INPUT_H, 1.0, false)
     }
 
     #[cfg(test)]
@@ -80,9 +118,10 @@ impl Bounds {
         motion: &Motion,
         input_h: f64,
     ) -> Self {
-        Self::new_scaled_with_input_height(size, anchor, has_query, motion, input_h, 1.0)
+        Self::new_scaled_with_options(size, anchor, has_query, motion, input_h, 1.0, false)
     }
 
+    #[allow(dead_code)]
     pub fn new_scaled_with_input_height(
         size: (f64, f64),
         anchor: (f64, f64),
@@ -91,77 +130,282 @@ impl Bounds {
         input_h: f64,
         ui_scale: f64,
     ) -> Self {
+        Self::new_scaled_with_options(size, anchor, has_query, motion, input_h, ui_scale, false)
+    }
+
+    pub fn new_scaled_with_options(
+        size: (f64, f64),
+        anchor: (f64, f64),
+        has_query: bool,
+        motion: &Motion,
+        input_h: f64,
+        ui_scale: f64,
+        has_bubble: bool,
+    ) -> Self {
         let user_scale = if ui_scale.is_finite() {
             ui_scale.clamp(0.6, 2.0)
         } else {
             1.0
         };
-        let grid_header = if has_query {
+        let base_header = if has_query {
             HEADER_QUERY
         } else {
             HEADER_PLAIN
         };
+        let grid_header = base_header + if has_bubble { BUBBLE_HEADER_EXTRA } else { 0.0 };
         let grid_h = grid_header + GRID_H + FOOTER;
         let list_rows = motion.list_rows();
-        let list_h = grid_header + list_rows * LIST_ROW_H + LIST_FOOTER;
+        let list_h = base_header + list_rows * LIST_ROW_H + LIST_FOOTER;
 
         let w_box = motion.box_mix().clamp(0.0, 1.0);
         let w_list = motion.list_mix().clamp(0.0, 1.0);
         let w_input = motion.input_mix().clamp(0.0, 1.0);
-        let w_sum = w_box + w_list + w_input;
+        let w_circle = motion.circle_mix().clamp(0.0, 1.0);
+        let w_sum = w_box + w_list + w_input + w_circle;
         let t = w_sum.clamp(0.0, 1.0);
+        let circle_d = motion.circle_diameter();
 
-        let (target_w, target_h, header, footer) = if w_sum > 1e-6 {
+        let w_floating = w_list + w_input + w_circle;
+        let has_inline_bubble = has_bubble && (w_sum <= 1e-6 || w_box >= w_floating);
+        let has_floating_bubble = has_bubble && !has_inline_bubble;
+
+        let (target_w, target_h, target_radius, header, footer) = if w_sum > 1e-6 {
             (
-                (w_box * WIDTH + w_list * LIST_W + w_input * INPUT_W) / w_sum,
-                (w_box * grid_h + w_list * list_h + w_input * input_h) / w_sum,
-                (w_box * grid_header + w_list * grid_header + w_input * INPUT_HEADER) / w_sum,
+                (w_box * WIDTH + w_list * LIST_W + w_input * INPUT_W + w_circle * circle_d) / w_sum,
+                (w_box * grid_h + w_list * list_h + w_input * input_h + w_circle * circle_d) / w_sum,
+                ((w_box + w_list + w_input) * BOX_RADIUS + w_circle * (circle_d * 0.5)) / w_sum,
+                (w_box * grid_header + w_list * base_header + w_input * INPUT_HEADER) / w_sum,
                 (w_box * FOOTER + w_list * LIST_FOOTER + w_input * INPUT_FOOTER) / w_sum,
             )
         } else {
-            (WIDTH, grid_h, grid_header, FOOTER)
+            (WIDTH, grid_h, BOX_RADIUS, grid_header, FOOTER)
         };
 
-        let fit = (size.0 / (target_w + 20.0))
-            .min(size.1 / (target_h + 20.0))
+        let float_top = if has_floating_bubble {
+            PROGRESS_BUBBLE_BAND
+        } else {
+            0.0
+        };
+        let fit_w = if has_floating_bubble {
+            target_w.max(PROGRESS_BUBBLE_W)
+        } else {
+            target_w
+        };
+        let fit = (size.0 / (fit_w + 20.0))
+            .min(size.1 / (target_h + float_top + 20.0))
             .min(user_scale)
             .max(0.0);
-        let center = |anchor: f64, extent: f64, screen: f64| {
-            let margin = (extent / 2.0 + 8.0) * fit;
-            anchor.max(margin).min(screen - margin)
+        let center_x = |anchor_x: f64| {
+            let margin = (fit_w / 2.0 + 8.0) * fit;
+            anchor_x.max(margin).min(size.0 - margin)
         };
-        let ring = Geometry::new_scaled(size.0, size.1, anchor.0, anchor.1, user_scale);
+        let center_y = |anchor_y: f64| {
+            let top_margin = (target_h / 2.0 + float_top + 8.0) * fit;
+            let bot_margin = (target_h / 2.0 + 8.0) * fit;
+            anchor_y.max(top_margin).min(size.1 - bot_margin)
+        };
+        let ring = Geometry::new_scaled_with_bubble(
+            size.0,
+            size.1,
+            anchor.0,
+            anchor.1,
+            user_scale,
+            has_bubble,
+        );
         let scale = lerp(ring.scale, fit, t) * motion.scale();
         // Interpolate screen-space extents as well as the center on small outputs.
         let extent = |from, to| {
             lerp(from * ring.scale, to * fit, t) / lerp(ring.scale, fit, t).max(f64::EPSILON)
         };
-        let hole_t = (1.0 - (t / 0.52).min(1.0)).powi(2);
+        let hole_close_span = if w_circle > w_box + w_list + w_input {
+            0.68
+        } else {
+            0.52
+        };
+        let hole_t = (1.0 - (t / hole_close_span).min(1.0)).powi(2);
         let hole = INNER * hole_t;
         Self {
-            cx: lerp(ring.center_x, center(anchor.0, target_w, size.0), t),
-            cy: lerp(ring.center_y, center(anchor.1, target_h, size.1), t),
+            cx: lerp(ring.center_x, center_x(anchor.0), t),
+            cy: lerp(ring.center_y, center_y(anchor.1), t),
             width: extent(2.0 * OUTER, target_w),
             height: extent(2.0 * OUTER, target_h),
-            radius: extent(OUTER, BOX_RADIUS),
+            radius: extent(OUTER, target_radius),
             hole: if hole < 1.0 { 0.0 } else { hole },
             header,
             footer,
             list_rows,
             list_rows_settled: motion.list_rows_settled(),
+            circle_diameter_settled: motion.circle_diameter_settled(),
             scale,
+            settled_scale: fit,
             t,
             box_t: w_box,
             list_t: w_list,
             input_t: w_input,
+            circle_t: w_circle,
+            windowed: false,
+            shell_handled: false,
+            has_inline_bubble,
+            has_floating_bubble,
+            grid_cols: GRID_COLUMNS,
+            grid_rows: GRID_ROWS,
         }
     }
 
-    fn local(&self, (x, y): (f64, f64)) -> (f64, f64) {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn new_windowed(
+        size: (f64, f64),
+        has_query: bool,
+        motion: &Motion,
+        ui_scale: f64,
+    ) -> Self {
+        Self::new_windowed_with_bubble(size, has_query, motion, ui_scale, false)
+    }
+
+    pub fn new_windowed_with_bubble(
+        size: (f64, f64),
+        has_query: bool,
+        motion: &Motion,
+        ui_scale: f64,
+        has_bubble: bool,
+    ) -> Self {
+        let user_scale = if ui_scale.is_finite() {
+            ui_scale.clamp(0.6, 2.0)
+        } else {
+            1.0
+        };
+        let scale = user_scale;
+        let width = (size.0 / scale).max(1.0);
+        let height = (size.1 / scale).max(1.0);
+        let (grid_cols, grid_rows) =
+            windowed_grid_dimensions_with_bubble(size, user_scale, has_bubble);
+        let w_box = motion.box_mix().clamp(0.0, 1.0);
+        let w_list = motion.list_mix().clamp(0.0, 1.0);
+        let w_input = motion.input_mix().clamp(0.0, 1.0);
+        let w_circle = motion.circle_mix().clamp(0.0, 1.0);
+        let q_mix = if motion.is_windowed() {
+            motion.query_bar_mix()
+        } else {
+            f64::from(has_query)
+        };
+        let bubble_extra = if has_bubble { BUBBLE_HEADER_EXTRA } else { 0.0 };
+        let grid_header = lerp(HEADER_PLAIN, HEADER_QUERY, q_mix) + bubble_extra;
+        let header = lerp(grid_header, INPUT_HEADER + bubble_extra, w_input);
+        let footer = lerp(FOOTER, INPUT_FOOTER, w_input);
+        Self {
+            cx: size.0 * 0.5,
+            cy: size.1 * 0.5,
+            width,
+            height,
+            radius: 0.0,
+            hole: 0.0,
+            header,
+            footer,
+            list_rows: motion.list_rows(),
+            list_rows_settled: motion.list_rows_settled(),
+            circle_diameter_settled: true,
+            scale,
+            settled_scale: scale,
+            t: 1.0,
+            box_t: w_box,
+            list_t: w_list,
+            input_t: w_input,
+            circle_t: w_circle,
+            windowed: true,
+            shell_handled: false,
+            has_inline_bubble: has_bubble,
+            has_floating_bubble: false,
+            grid_cols,
+            grid_rows,
+        }
+    }
+
+    pub(super) fn inline_bubble_local(&self) -> (f64, f64) {
+        let top = -self.height * 0.5;
+        let bubble_cy = top + 40.0 + PROGRESS_BUBBLE_H * 0.5;
+        let bubble_w = (self.width - 36.0).clamp(160.0, 320.0);
+        (bubble_cy, bubble_w)
+    }
+
+    #[cfg(test)]
+    pub fn bubble_rect(&self) -> Option<(f64, f64, f64, f64)> {
+        if self.scale <= 0.0 {
+            return None;
+        }
+        if self.has_inline_bubble {
+            let (cy_local, w) = self.inline_bubble_local();
+            Some(bubble_abs_rect(
+                self.cx,
+                self.cy,
+                self.scale,
+                cy_local,
+                w,
+                PROGRESS_BUBBLE_H,
+            ))
+        } else if self.has_floating_bubble {
+            let cy_local = -self.height * 0.5 - 10.0 - PROGRESS_BUBBLE_H * 0.5;
+            Some(bubble_abs_rect(
+                self.cx,
+                self.cy,
+                self.scale,
+                cy_local,
+                PROGRESS_BUBBLE_W,
+                PROGRESS_BUBBLE_H,
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub fn center(&self) -> (f64, f64) {
+        (self.cx, self.cy)
+    }
+
+    pub fn with_shell_handled(mut self) -> Self {
+        self.shell_handled = true;
+        self
+    }
+
+    pub fn morph_target(&self) -> MorphTarget {
+        MorphTarget {
+            rect: MorphRect {
+                cx: self.cx,
+                cy: self.cy,
+                width: self.width * self.scale,
+                height: self.height * self.scale,
+                radius: self.radius * self.scale,
+            },
+            hole: self.hole * self.scale,
+            prefer_ring_opacity: self.t < 0.5,
+        }
+    }
+
+    pub(super) fn grid_body_h(&self) -> f64 {
+        if self.windowed {
+            (self.height - self.header - self.footer).max(CELL_H)
+        } else {
+            GRID_H
+        }
+    }
+
+    pub(super) fn grid_cell_size(&self) -> (f64, f64) {
+        if self.windowed {
+            let cw = ((self.width - LEFT - RIGHT_PAD).max(CELL_W)) / self.grid_cols as f64;
+            let ch = self.grid_body_h() / self.grid_rows as f64;
+            (cw, ch)
+        } else {
+            (CELL_W, CELL_H)
+        }
+    }
+
+    pub(super) fn local(&self, (x, y): (f64, f64)) -> (f64, f64) {
         ((x - self.cx) / self.scale, (y - self.cy) / self.scale)
     }
 
-    fn inside(&self, x: f64, y: f64) -> bool {
+    pub(super) fn inside(&self, x: f64, y: f64) -> bool {
+        if self.windowed {
+            return x.abs() <= self.width * 0.5 && y.abs() <= self.height * 0.5;
+        }
         let dx = (x.abs() - (self.width * 0.5 - self.radius)).max(0.0);
         let dy = (y.abs() - (self.height * 0.5 - self.radius)).max(0.0);
         dx.hypot(dy) <= self.radius && x.hypot(y) >= self.hole
@@ -174,9 +418,9 @@ impl Bounds {
 
     fn tile(&self, sector: &Sector<'_>) -> Tile {
         let index = sector.slot.grid_index();
-        let gx = LEFT + (index % GRID_COLUMNS) as f64 * CELL_W + CELL_W / 2.0 - WIDTH / 2.0;
-        let gy = self.header + ((index / GRID_COLUMNS) as f64 + 0.5) * CELL_H
-            - (self.header + GRID_H + FOOTER) * 0.5;
+        let (cw, ch) = self.grid_cell_size();
+        let gx = LEFT + (index % self.grid_cols) as f64 * cw + cw * 0.5 - self.width * 0.5;
+        let gy = self.grid_top() + (index / self.grid_cols) as f64 * ch + ch * 0.5;
         let (x, y, emerge_alpha, emerge_scale) = if sector.slot.born_in_box() {
             let expand = lerp(0.76, 1.0, self.box_t);
             (
@@ -203,11 +447,21 @@ impl Bounds {
                 emerge_scale,
             )
         };
+        let target_w = if self.windowed {
+            cw.min(CELL_W * 1.35) - 8.0
+        } else {
+            CELL_W - 8.0
+        };
+        let target_h = if self.windowed {
+            ch.min(CELL_H * 1.25) - 8.0
+        } else {
+            CELL_H - 8.0
+        };
         Tile {
             x,
             y,
-            width: lerp(84.0, CELL_W - 8.0, self.box_t),
-            height: lerp(72.0, CELL_H - 8.0, self.box_t),
+            width: lerp(84.0, target_w, self.box_t),
+            height: lerp(72.0, target_h, self.box_t),
             emerge_alpha,
             emerge_scale,
         }
@@ -240,20 +494,22 @@ impl Bounds {
             .last()
     }
 
-    fn grid_top(&self) -> f64 {
+    pub(super) fn grid_top(&self) -> f64 {
         -self.height / 2.0 + self.header
     }
 
     fn thumb(&self, first: usize, total: usize) -> Option<(f64, f64)> {
-        let rows = total.div_ceil(GRID_COLUMNS);
-        if rows <= GRID_ROWS || self.box_t < 0.96 {
+        let cols = self.grid_cols;
+        let visible_rows = self.grid_rows;
+        let rows = total.div_ceil(cols);
+        if rows <= visible_rows || self.box_t < 0.96 {
             return None;
         }
-        let track_h = GRID_H - 8.0;
-        let height = (track_h * GRID_ROWS as f64 / rows as f64).max(26.0);
+        let track_h = (self.grid_body_h() - 8.0).max(26.0);
+        let height = (track_h * visible_rows as f64 / rows as f64).max(26.0);
         let top = self.grid_top()
             + 4.0
-            + (track_h - height) * (first / GRID_COLUMNS) as f64 / (rows - GRID_ROWS) as f64;
+            + (track_h - height) * (first / cols) as f64 / (rows - visible_rows) as f64;
         Some((top, height))
     }
 
@@ -261,7 +517,7 @@ impl Bounds {
         let (top, height) = self.thumb(first, total)?;
         let (x, y) = self.local(pos);
         if !(self.width / 2.0 - 16.0..self.width / 2.0).contains(&x)
-            || !(self.grid_top()..self.grid_top() + GRID_H).contains(&y)
+            || !(self.grid_top()..self.grid_top() + self.grid_body_h()).contains(&y)
         {
             return None;
         }
@@ -277,15 +533,16 @@ impl Bounds {
         let Some((_, height)) = self.thumb(0, total) else {
             return 0;
         };
-        let track_h = GRID_H - 8.0;
+        let cols = self.grid_cols;
+        let visible_rows = self.grid_rows;
+        let track_h = (self.grid_body_h() - 8.0).max(26.0);
         let fraction = ((self.local(pos).1 - (self.grid_top() + 4.0) - grab)
-            / (track_h - height))
+            / (track_h - height).max(1.0))
             .clamp(0.0, 1.0);
-        (fraction * (total.div_ceil(GRID_COLUMNS) - GRID_ROWS) as f64).round() as usize
-            * GRID_COLUMNS
+        (fraction * (total.div_ceil(cols) - visible_rows) as f64).round() as usize * cols
     }
 
-    fn list_body_height(&self) -> f64 {
+    pub(super) fn list_body_height(&self) -> f64 {
         self.list_rows * LIST_ROW_H
     }
 
@@ -516,9 +773,16 @@ impl Bounds {
         (x, y, w, h)
     }
 
-    pub fn slider_thumb_center(&self, visual_value: f64, overshoot: f64) -> (f64, f64) {
+    pub fn slider_thumb_center(
+        &self,
+        field: SliderField,
+        visual_value: f64,
+        overshoot: f64,
+    ) -> (f64, f64) {
         let (tx, ty, tw, th) = self.slider_track_rect();
-        let frac = (visual_value / 100.0).clamp(0.0, 1.0);
+        let min_f = f64::from(field.min());
+        let span = f64::from(field.max().saturating_sub(field.min()).max(1));
+        let frac = ((visual_value - min_f) / span).clamp(0.0, 1.0);
         (tx + frac * tw + overshoot, ty + th * 0.5)
     }
 
@@ -531,14 +795,19 @@ impl Bounds {
         x >= tx - 16.0 && x <= tx + tw + 16.0 && y >= ty - 18.0 && y <= ty + th + 18.0
     }
 
-    pub fn slider_grab_offset(&self, pos: (f64, f64), visual_value: f64) -> f64 {
+    pub fn slider_grab_offset(&self, pos: (f64, f64), field: SliderField, visual_value: f64) -> f64 {
         let (x, _) = self.local(pos);
-        let (thumb_x, _) = self.slider_thumb_center(visual_value, 0.0);
+        let (thumb_x, _) = self.slider_thumb_center(field, visual_value, 0.0);
         let dx = x - thumb_x;
         if dx.abs() <= 16.0 { dx } else { 0.0 }
     }
 
-    pub fn slider_drag_value(&self, pos: (f64, f64), grab_offset_x: f64) -> (u8, f64, f64) {
+    pub fn slider_drag_value(
+        &self,
+        pos: (f64, f64),
+        field: SliderField,
+        grab_offset_x: f64,
+    ) -> (u8, f64, f64) {
         let (x, _) = self.local(pos);
         let (tx, _, tw, _) = self.slider_track_rect();
         let raw_px = (x - grab_offset_x) - tx;
@@ -549,20 +818,27 @@ impl Bounds {
         } else {
             0.0
         };
-        let exact = (raw_px / tw * 100.0).clamp(0.0, 100.0);
+        let min_f = f64::from(field.min());
+        let max_f = f64::from(field.max());
+        let span = (max_f - min_f).max(1.0);
+        let exact = (min_f + raw_px / tw * span).clamp(min_f, max_f);
         (exact.round() as u8, exact, overshoot)
     }
 
-    fn path(&self, cr: &Context) {
+    pub(super) fn path(&self, cr: &Context) {
         cr.new_path();
-        rounded_rect(
-            cr,
-            -self.width / 2.0,
-            -self.height / 2.0,
-            self.width,
-            self.height,
-            self.radius,
-        );
+        if self.windowed || self.radius <= 0.01 {
+            cr.rectangle(-self.width / 2.0, -self.height / 2.0, self.width, self.height);
+        } else {
+            rounded_rect(
+                cr,
+                -self.width / 2.0,
+                -self.height / 2.0,
+                self.width,
+                self.height,
+                self.radius,
+            );
+        }
         if self.hole > 0.01 {
             cr.new_sub_path();
             cr.arc_negative(0.0, 0.0, self.hole, TAU, 0.0);
@@ -570,7 +846,12 @@ impl Bounds {
         }
     }
 
-    fn blur_region(&self) -> Result<Region, cairo::Error> {
+    pub(super) fn blur_region(&self) -> Result<Region, cairo::Error> {
+        if self.windowed {
+            let w = (self.cx * 2.0).ceil().max(0.0) as i32;
+            let h = (self.cy * 2.0).ceil().max(0.0) as i32;
+            return Ok(Region::create_rectangle(&RectangleInt::new(0, 0, w, h)));
+        }
         let key = [
             self.cx.to_bits(),
             self.cy.to_bits(),
@@ -590,21 +871,15 @@ impl Bounds {
             {
                 return Ok(region.copy());
             }
-            let pixel = |edge: f64| (edge - 0.5).ceil() as i32;
-            let half = self.height * 0.5;
-            let rows: Vec<_> =
-                (pixel(self.cy - half * self.scale)..pixel(self.cy + half * self.scale))
-                    .filter_map(|y| {
-                        let local = (y as f64 + 0.5 - self.cy) / self.scale;
-                        let dy = (local.abs() - (half - self.radius)).max(0.0);
-                        let reach = self.width / 2.0 - self.radius
-                            + (self.radius.powi(2) - dy.powi(2)).max(0.0).sqrt();
-                        let left = pixel(self.cx - reach * self.scale);
-                        let right = pixel(self.cx + reach * self.scale);
-                        (right > left).then(|| RectangleInt::new(left, y, right - left, 1))
-                    })
-                    .collect();
-            let region = Region::create_rectangles(&rows);
+            let mut scratch = reko_lib::wayland_blur::RegionScratch::new();
+            scratch.fill_rounded_rect(
+                self.cx,
+                self.cy,
+                self.width * self.scale,
+                self.height * self.scale,
+                self.radius * self.scale,
+            );
+            let region = scratch.to_region();
             if self.hole > 0.01 {
                 let diameter = 2.0 * self.hole * self.scale;
                 region.subtract(&capsule_region(self.cx, self.cy, diameter, diameter))?;
@@ -621,12 +896,29 @@ impl Bounds {
         if self.scale <= 0.0 {
             return RectangleInt::new(0, 0, 0, 0);
         }
+        if self.windowed {
+            return RectangleInt::new(
+                0,
+                0,
+                (self.cx * 2.0).ceil().max(0.0) as i32,
+                (self.cy * 2.0).ceil().max(0.0) as i32,
+            );
+        }
         let mut hw = (self.width * 0.5 + 12.0) * self.scale;
         let mut hh_top = (self.height * 0.5 + 12.0) * self.scale;
         let mut hh_bot = (self.height * 0.5 + 13.0) * self.scale;
+        if self.has_floating_bubble {
+            hw = hw.max((PROGRESS_BUBBLE_W * 0.5 + 10.0) * self.scale);
+            hh_top = hh_top.max((self.height * 0.5 + PROGRESS_BUBBLE_BAND + 12.0) * self.scale);
+        }
         if self.t < 0.30 {
+            let top_cap = if self.has_inline_bubble || self.has_floating_bubble {
+                TOP + PROGRESS_BUBBLE_BAND
+            } else {
+                TOP
+            };
             hw = hw.max((SIDE + 4.0) * self.scale);
-            hh_top = hh_top.max((TOP + 4.0) * self.scale);
+            hh_top = hh_top.max((top_cap + 4.0) * self.scale);
             hh_bot = hh_bot.max((BOTTOM + 4.0) * self.scale);
         }
         let x0 = (self.cx - hw).floor() as i32 - 2;
@@ -707,7 +999,7 @@ fn label(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_cached_label(
+pub(super) fn draw_cached_label(
     cr: &Context,
     text: &str,
     size: f64,
@@ -747,7 +1039,13 @@ fn draw_cached_label(
     Ok(())
 }
 
-fn draw_soft_divider(cr: &Context, width: f64, y: f64, rgb: Rgb, alpha: f64) -> Result<(), cairo::Error> {
+pub(super) fn draw_soft_divider(
+    cr: &Context,
+    width: f64,
+    y: f64,
+    rgb: Rgb,
+    alpha: f64,
+) -> Result<(), cairo::Error> {
     let half = width / 2.0 - 20.0;
     color(cr, rgb, alpha);
     cr.set_line_width(1.0);
@@ -764,7 +1062,12 @@ pub struct GridState {
     pub dragging_thumb: bool,
 }
 
-fn draw_box_shadow(cr: &Context, b: Bounds, p: &Palette, fast_morph: bool) -> Result<(), cairo::Error> {
+pub(super) fn draw_box_shadow(
+    cr: &Context,
+    b: Bounds,
+    p: &Palette,
+    fast_morph: bool,
+) -> Result<(), cairo::Error> {
     // Graduated shadow outside the morphing glass outline (matches ring_material at t=0).
     let prev_tol = cr.tolerance();
     if fast_morph {
@@ -803,18 +1106,18 @@ fn draw_box_shadow(cr: &Context, b: Bounds, p: &Palette, fast_morph: bool) -> Re
     Ok(())
 }
 
-fn draw_box_glass(
+pub(super) fn draw_box_glass(
     cr: &Context,
     b: Bounds,
     material: Material,
     p: &Palette,
 ) -> Result<(), cairo::Error> {
     b.path(cr);
-    color(cr, p.ring_fill(), material.panel_opacity(b.t, 0.96, 1.0));
+    color(cr, p.ring_fill(), material.morphed_panel_opacity(b.t, 0.96, 1.0));
     cr.fill()
 }
 
-fn draw_outer_rim(
+pub(super) fn draw_outer_rim(
     cr: &Context,
     b: Bounds,
     high_contrast: bool,
@@ -834,7 +1137,7 @@ fn draw_outer_rim(
     cr.stroke()
 }
 
-fn draw_hole_rim(
+pub(super) fn draw_hole_rim(
     cr: &Context,
     hole: f64,
     high_contrast: bool,
@@ -865,6 +1168,8 @@ struct SettledBoxKey {
     radius: u64,
     header: u64,
     footer: u64,
+    draw_dividers: bool,
+    windowed: bool,
     material: Material,
     high_contrast: bool,
     ring_top: [u64; 3],
@@ -878,23 +1183,46 @@ struct SettledBoxKey {
     sy: u64,
 }
 
-fn draw_settled_box_shell_cached(
+pub(super) fn draw_settled_box_shell_cached(
     cr: &Context,
     b: Bounds,
     material: Material,
     high_contrast: bool,
     p: &Palette,
 ) -> Result<(), cairo::Error> {
+    draw_settled_shell_cached(cr, b, material, high_contrast, p, true)
+}
+
+pub(super) fn draw_settled_circle_shell_cached(
+    cr: &Context,
+    b: Bounds,
+    material: Material,
+    high_contrast: bool,
+    p: &Palette,
+) -> Result<(), cairo::Error> {
+    draw_settled_shell_cached(cr, b, material, high_contrast, p, false)
+}
+
+fn draw_settled_shell_cached(
+    cr: &Context,
+    b: Bounds,
+    material: Material,
+    high_contrast: bool,
+    p: &Palette,
+    draw_dividers: bool,
+) -> Result<(), cairo::Error> {
     thread_local! {
         static CACHE: RefCell<Option<(SettledBoxKey, ImageSurface)>> = const { RefCell::new(None) };
     }
-    let (sx, sy) = surface_device_scale(cr);
+    let (sx, sy) = raster_device_scale(cr);
     let key = SettledBoxKey {
         width: b.width.to_bits(),
         height: b.height.to_bits(),
         radius: b.radius.to_bits(),
-        header: b.header.to_bits(),
-        footer: b.footer.to_bits(),
+        header: if draw_dividers { b.header.to_bits() } else { 0 },
+        footer: if draw_dividers { b.footer.to_bits() } else { 0 },
+        draw_dividers,
+        windowed: b.windowed,
         material,
         high_contrast,
         ring_top: rgb_bits(p.ring_top),
@@ -907,8 +1235,9 @@ fn draw_settled_box_shell_cached(
         sx: sx.to_bits(),
         sy: sy.to_bits(),
     };
-    let half_w = b.width * 0.5 + BOX_SHELL_PAD;
-    let half_h = b.height * 0.5 + BOX_SHELL_PAD;
+    let pad = if b.windowed { 0.0 } else { BOX_SHELL_PAD };
+    let half_w = b.width * 0.5 + pad;
+    let half_h = b.height * 0.5 + pad;
     let surface = CACHE.with(|cache| -> Result<ImageSurface, cairo::Error> {
         let mut slot = cache.borrow_mut();
         if let Some((cached_key, surf)) = slot.as_ref()
@@ -916,32 +1245,39 @@ fn draw_settled_box_shell_cached(
         {
             return Ok(surf.clone());
         }
-        let dim_x = (half_w * 2.0 * sx).ceil() as i32;
-        let dim_y = (half_h * 2.0 * sy).ceil() as i32;
+        let dim_x = (half_w * 2.0 * sx).ceil().max(1.0) as i32;
+        let dim_y = (half_h * 2.0 * sy).ceil().max(1.0) as i32;
         let surf = ImageSurface::create(Format::ARgb32, dim_x, dim_y)?;
         surf.set_device_scale(sx, sy);
         {
             let ctx = Context::new(&surf)?;
+            configure_crisp_context(&ctx);
             ctx.translate(half_w, half_h);
-            draw_box_shadow(&ctx, b, p, false)?;
+            if !b.windowed {
+                draw_box_shadow(&ctx, b, p, false)?;
+            }
             draw_box_glass(&ctx, b, material, p)?;
-            draw_soft_divider(
-                &ctx,
-                b.width,
-                b.grid_top() - 4.0,
-                p.divider,
-                if high_contrast { 0.45 } else { 0.14 },
-            )?;
-            if b.footer >= 28.0 {
+            if draw_dividers {
                 draw_soft_divider(
                     &ctx,
                     b.width,
-                    b.height / 2.0 - b.footer + 2.0,
+                    b.grid_top() - 4.0,
                     p.divider,
-                    if high_contrast { 0.40 } else { 0.11 },
+                    if high_contrast { 0.45 } else { 0.14 },
                 )?;
+                if b.footer >= 28.0 {
+                    draw_soft_divider(
+                        &ctx,
+                        b.width,
+                        b.height / 2.0 - b.footer + 2.0,
+                        p.divider,
+                        if high_contrast { 0.40 } else { 0.11 },
+                    )?;
+                }
             }
-            draw_outer_rim(&ctx, b, high_contrast, p)?;
+            if !b.windowed {
+                draw_outer_rim(&ctx, b, high_contrast, p)?;
+            }
         }
         *slot = Some((key, surf.clone()));
         Ok(surf)
@@ -965,9 +1301,12 @@ fn draw_tile(
     let tile_alpha = tile.emerge_alpha;
     let pressed = i.is_some() && view.pressed == i;
     let selected = i.is_some() && grid.selected == i;
+    let active_mark = slot.active_mark();
     let p = view.palette;
     let card_mix = smoothstep(0.18, 0.58, bounds.box_t);
-    let draw_card = (pressed || selected) && card_mix > 0.0 && slot.faces.last().is_some();
+    let draw_card = (pressed || selected || active_mark.is_some())
+        && card_mix > 0.0
+        && slot.faces.last().is_some();
     let badge_alpha = smoothstep(0.74, 0.96, bounds.box_t);
     let draw_badge = grid.shortcuts
         && (i.is_some() || slot.merging_to_ring())
@@ -985,28 +1324,63 @@ fn draw_tile(
         cr.scale(tile.emerge_scale, tile.emerge_scale);
     }
     if draw_card && let Some(face) = slot.faces.last() {
-        let tint = view.item_accent(face.item.icon);
+        let (base_tint, _) = view.item_accent_mixed(&face.item, slot.accent_mix(), pressed);
         let focus = slot.focus().clamp(0.0, 1.0);
-        let fill_alpha = if pressed {
-            0.27
+        if let Some((mark, mark_t)) = active_mark {
+            let mark_tint = p.mark_accent(mark);
+            let fill_alpha = if pressed {
+                0.28
+            } else if selected {
+                0.17 + 0.06 * focus
+            } else {
+                0.11
+            } * mark_t
+                * card_mix
+                * tile_alpha;
+            rounded_rect(
+                cr,
+                0.75 - tile.width / 2.0,
+                0.75 - tile.height / 2.0,
+                tile.width - 1.5,
+                tile.height - 1.5,
+                12.0,
+            );
+            color(cr, mark_tint, fill_alpha);
+            cr.fill_preserve()?;
+            let stroke_alpha = apply_mark_stroke_style(
+                cr,
+                mark,
+                view.motion.mark_phase(),
+                mark_t,
+                view.high_contrast,
+                card_mix * tile_alpha,
+                1.55,
+            );
+            color(cr, mark_tint, stroke_alpha);
+            cr.stroke()?;
+            cr.set_dash(&[], 0.0);
         } else {
-            0.11 + 0.08 * focus
-        } * card_mix
-            * tile_alpha;
-        let stroke_alpha = if view.high_contrast { 1.0 } else { 0.50 } * card_mix * tile_alpha;
-        cr.set_line_width(if view.high_contrast { 1.5 } else { 1.0 });
-        rounded_rect(
-            cr,
-            0.5 - tile.width / 2.0,
-            0.5 - tile.height / 2.0,
-            tile.width - 1.0,
-            tile.height - 1.0,
-            12.0,
-        );
-        color(cr, tint, fill_alpha);
-        cr.fill_preserve()?;
-        color(cr, tint, stroke_alpha);
-        cr.stroke()?;
+            let fill_alpha = if pressed {
+                0.27
+            } else {
+                0.11 + 0.08 * focus
+            } * card_mix
+                * tile_alpha;
+            let stroke_alpha = if view.high_contrast { 1.0 } else { 0.50 } * card_mix * tile_alpha;
+            cr.set_line_width(if view.high_contrast { 1.5 } else { 1.0 });
+            rounded_rect(
+                cr,
+                0.5 - tile.width / 2.0,
+                0.5 - tile.height / 2.0,
+                tile.width - 1.0,
+                tile.height - 1.0,
+                12.0,
+            );
+            color(cr, base_tint, fill_alpha);
+            cr.fill_preserve()?;
+            color(cr, base_tint, stroke_alpha);
+            cr.stroke()?;
+        }
     }
     let icon_y = lerp(-9.0, -15.0, bounds.box_t);
     let plate = lerp(32.0, 48.0, bounds.box_t);
@@ -1022,6 +1396,19 @@ fn draw_tile(
             continue;
         }
         let item = &face.item;
+        let icon_alpha = match active_mark {
+            Some((FileMark::Cut, s)) => alpha * (1.0 - 0.38 * s),
+            _ => alpha,
+        };
+        let (base_tint, tint_transitioning) =
+            view.item_accent_mixed(item, slot.accent_mix(), pressed);
+        let (plate_tint, plate_transitioning) = match active_mark {
+            Some((m, s)) => (
+                lerp_rgb(base_tint, p.mark_accent(m), 0.72 * s),
+                tint_transitioning || (s > 0.002 && s < 0.998),
+            ),
+            None => (base_tint, tint_transitioning),
+        };
         cr.save()?;
         let zoom = if pressed { 0.96 } else { 1.0 + 0.04 * focus };
         if (zoom - 1.0).abs() >= 1e-4 {
@@ -1032,7 +1419,17 @@ fn draw_tile(
         if tilt.abs() >= 0.003 {
             cr.rotate(tilt);
         }
-        draw_icon_plate_tinted(cr, item, view.item_accent(item.icon), 0.0, plate, icon_size, p, alpha)?;
+        draw_icon_plate_live(
+            cr,
+            item,
+            plate_tint,
+            plate_transitioning,
+            0.0,
+            plate,
+            icon_size,
+            p,
+            icon_alpha,
+        )?;
         cr.restore()?;
 
         // Cache-friendly tile labels: short labels share one unconstrained surface
@@ -1046,6 +1443,10 @@ fn draw_tile(
         } else {
             let quantized = ((avail_w / 16.0).floor() as i32 * 16).max(48);
             (quantized, 0, Alignment::Center, EllipsizeMode::End)
+        };
+        let label_alpha = match active_mark {
+            Some((FileMark::Cut, s)) => alpha * (1.0 - 0.14 * s),
+            _ => alpha,
         };
         if let Some(cached) = cached_text_surface(
             cr,
@@ -1069,7 +1470,7 @@ fn draw_tile(
                 &cached.surface,
                 tx + cached.origin_x,
                 label_y + cached.origin_y,
-                alpha,
+                label_alpha,
             )?;
         }
     }
@@ -1097,6 +1498,130 @@ fn draw_tile(
     cr.restore()
 }
 
+pub(super) fn draw_panel_progress_bubble(
+    cr: &Context,
+    b: Bounds,
+    view: &View<'_>,
+    material: Material,
+    blur: Option<&Region>,
+    inline_alpha: f64,
+) -> Result<(), cairo::Error> {
+    let Some(pb) = view.progress else {
+        return Ok(());
+    };
+    if pb.full_view || view.motion.loading_pose().is_some() {
+        return Ok(());
+    }
+    if b.has_inline_bubble {
+        if inline_alpha <= 0.004 {
+            return Ok(());
+        }
+        let (bubble_cy, bubble_w) = b.inline_bubble_local();
+        let rect = draw_progress_capsule(
+            cr,
+            b.cx,
+            b.cy,
+            b.scale,
+            bubble_cy,
+            bubble_w,
+            true,
+            false,
+            pb,
+            view,
+            material,
+            None,
+            inline_alpha,
+        )?;
+        if let Some(slot) = pb.bubble_rect {
+            slot.set(Some(rect));
+        }
+    } else if b.has_floating_bubble && !b.shell_handled {
+        let bubble_cy = -b.height * 0.5 - 10.0 - PROGRESS_BUBBLE_H * 0.5;
+        let rect = draw_progress_capsule(
+            cr,
+            b.cx,
+            b.cy,
+            b.scale,
+            bubble_cy,
+            PROGRESS_BUBBLE_W,
+            true,
+            true,
+            pb,
+            view,
+            material,
+            blur,
+            1.0,
+        )?;
+        if let Some(slot) = pb.bubble_rect {
+            slot.set(Some(rect));
+        }
+    }
+    Ok(())
+}
+
+fn draw_inline_progress_bar(
+    cr: &Context,
+    b: Bounds,
+    pb: ProgressBar<'_>,
+    high_contrast: bool,
+    p: &Palette,
+    center_y: f64,
+) -> Result<(), cairo::Error> {
+    let bar_w = (b.width - 96.0).clamp(180.0, 340.0);
+    let x = -bar_w * 0.5;
+    let y = center_y;
+    draw_cached_label(
+        cr,
+        pb.label,
+        11.5,
+        false,
+        x,
+        y,
+        (bar_w - 48.0).max(40.0),
+        EllipsizeMode::End,
+        p.text_primary,
+        0.95,
+    )?;
+    if !pb.percent.is_empty()
+        && let Some(cached) = cached_text_surface(
+            cr,
+            pb.percent,
+            11.5,
+            true,
+            48,
+            0,
+            EllipsizeMode::None,
+            Alignment::Right,
+            pb.accent,
+            None,
+        )?
+    {
+        let ty = y - f64::from(cached.logical_h) * 0.5;
+        paint_surface(
+            cr,
+            &cached.surface,
+            x + bar_w - 48.0 + cached.origin_x,
+            ty + cached.origin_y,
+            0.98,
+        )?;
+    }
+    let expansion = 0.45;
+    SnakeBar {
+        x,
+        center_y: y + 16.0,
+        width: bar_w,
+        progress: pb.fraction,
+        expansion,
+        wave: SnakeWave::new(expansion, 1.0, pb.fraction, bar_w),
+        phase: pb.phase,
+        accent: pb.accent,
+        track: p.divider,
+        high_contrast,
+        opacity: 1.0,
+    }
+    .draw(cr)
+}
+
 pub fn draw(
     cr: &Context,
     b: Bounds,
@@ -1106,33 +1631,39 @@ pub fn draw(
     if b.scale <= 0.0 {
         return Ok(Region::create());
     }
+    let _raster_guard = RasterScaleGuard::new(b.settled_scale);
     let p = view.palette;
     let material = Material::for_view(view);
-    let settled = b.t >= 0.9999 && b.hole == 0.0 && b.box_t >= 0.9999;
+    let q_mix = view.motion.query_bar_mix();
+    let header_settled = !b.windowed || q_mix <= 0.001 || q_mix >= 0.999;
+    let settled =
+        !b.shell_handled && b.t >= 0.9999 && b.hole == 0.0 && b.box_t >= 0.9999 && header_settled;
     cr.save()?;
+    configure_crisp_context(cr);
     cr.translate(b.cx, b.cy);
     cr.scale(b.scale, b.scale);
 
-    if material.uses_backdrop()
-        && let Some(bd) = view.backdrop
-    {
-        b.path(cr);
-        bd.paint_clipped(cr, 1.0)?;
-        cr.new_path();
-    }
-    if settled {
-        draw_settled_box_shell_cached(cr, b, material, view.high_contrast, p)?;
-    } else {
-        draw_box_shadow(cr, b, p, true)?;
-        let prev_tol = cr.tolerance();
-        cr.set_tolerance(0.35);
-        draw_box_glass(cr, b, material, p)?;
-        cr.set_tolerance(prev_tol);
+    if !b.shell_handled {
+        if settled {
+            draw_settled_box_shell_cached(cr, b, material, view.high_contrast, p)?;
+        } else {
+            if !b.windowed {
+                draw_box_shadow(cr, b, p, true)?;
+            }
+            let prev_tol = cr.tolerance();
+            cr.set_tolerance(0.35);
+            draw_box_glass(cr, b, material, p)?;
+            cr.set_tolerance(prev_tol);
+        }
     }
 
     // Fade out only the ring's radial dividers & outer highlight arc; items themselves
     // are rendered once below so they glide seamlessly into the grid without ghosting.
-    let ring_chrome = (1.0 - b.t / 0.28).clamp(0.0, 1.0);
+    let ring_chrome = if b.windowed {
+        0.0
+    } else {
+        (1.0 - b.t / 0.28).clamp(0.0, 1.0)
+    };
     if ring_chrome > 0.0 {
         cr.save()?;
         b.path(cr);
@@ -1155,27 +1686,88 @@ pub fn draw(
         cr.restore()?;
     }
 
-    for siblings in [true, false] {
-        for sector in view.motion.sectors() {
-            if sector.slot.ring_sibling() != siblings {
-                continue;
+    let body_top = b.grid_top();
+    let body_h = b.grid_body_h();
+    let body_cy = body_top + body_h * 0.5;
+    let mut drew_inline_loading = false;
+    if b.windowed {
+        let full_progress = view
+            .progress
+            .filter(|pb| pb.full_view || view.motion.loading_pose().is_some());
+        let spinner_scale = (body_h.min(b.width - 40.0) / 380.0).clamp(0.38, 0.68);
+        let spinner_cy = if full_progress.is_some() {
+            body_cy - 24.0
+        } else {
+            body_cy
+        };
+        cr.save()?;
+        cr.rectangle(-b.width * 0.5, body_top, b.width, body_h);
+        cr.clip();
+        drew_inline_loading = draw_loading_spinner_inline(cr, view, spinner_cy, spinner_scale)?;
+        if let Some(pb) = full_progress {
+            let pb_y = if drew_inline_loading {
+                spinner_cy + OUTER * spinner_scale + 22.0
+            } else {
+                body_cy
+            };
+            draw_inline_progress_bar(cr, b, pb, view.high_contrast, p, pb_y)?;
+            drew_inline_loading = true;
+        }
+        cr.restore()?;
+    }
+
+    if !drew_inline_loading {
+        let nav_slide = if b.windowed {
+            view.motion.nav_slide()
+        } else {
+            0.0
+        };
+        let win_settle = if b.windowed {
+            view.motion.window_settle()
+        } else {
+            1.0
+        };
+        let body_transform =
+            b.windowed && (nav_slide.abs() > 0.05 || (win_settle - 1.0).abs() > 0.001);
+        if body_transform {
+            cr.save()?;
+            cr.rectangle(-b.width * 0.5, body_top, b.width, body_h);
+            cr.clip();
+            cr.translate(nav_slide, body_cy);
+            if (win_settle - 1.0).abs() > 0.001 {
+                cr.scale(win_settle, win_settle);
             }
-            if sector.slot.index.is_some()
-                || sector.slot.merging_to_ring()
-                || b.box_t < 0.45
-                || (view.count == 0 && sector.slot.born_in_box())
-            {
-                draw_tile(cr, b, sector, view, grid)?;
+            cr.translate(0.0, -body_cy);
+        }
+        for siblings in [true, false] {
+            for sector in view.motion.sectors() {
+                if sector.slot.ring_sibling() != siblings {
+                    continue;
+                }
+                if sector.slot.index.is_some()
+                    || sector.slot.merging_to_ring()
+                    || b.box_t < 0.45
+                    || (view.count == 0 && sector.slot.born_in_box())
+                {
+                    draw_tile(cr, b, sector, view, grid)?;
+                }
             }
+        }
+        if body_transform {
+            cr.restore()?;
         }
     }
 
-    let box_chrome = smoothstep(0.65, 0.96, b.box_t);
+    let box_chrome = if b.windowed {
+        1.0
+    } else {
+        smoothstep(0.65, 0.96, b.box_t)
+    };
     if box_chrome > 0.0 {
         let x = -b.width / 2.0 + 20.0;
         let top = -b.height / 2.0;
 
-        let range_text = if grid.total > 0 {
+        let range_text = if !drew_inline_loading && grid.total > 0 {
             format!(
                 "{}–{} / {}",
                 grid.first + 1,
@@ -1186,7 +1778,7 @@ pub fn draw(
             String::new()
         };
         let range_width = f64::from(measure_text(&range_text, 11.5, false).0) + 4.0;
-        let right = b.width / 2.0 - 20.0 - range_width;
+        let mut right = b.width / 2.0 - 20.0 - range_width;
         draw_cached_label(
             cr,
             &range_text,
@@ -1199,6 +1791,23 @@ pub fn draw(
             p.text_suggestion,
             0.90 * box_chrome,
         )?;
+        if let Some(badge) = view.staging_badge {
+            let (bw, _) = measure_text(badge.label, 11.0, true);
+            let pill_w = (f64::from(bw) + 20.0).clamp(48.0, 148.0);
+            let pill_cx = right - 10.0 - pill_w * 0.5;
+            draw_staging_pill(
+                cr,
+                pill_cx,
+                top + 23.0,
+                badge,
+                view.motion.mark_phase(),
+                p,
+                material,
+                view.high_contrast,
+                box_chrome,
+            )?;
+            right = pill_cx - pill_w * 0.5;
+        }
         let title = if view.title.is_empty() {
             "Main menu"
         } else {
@@ -1217,49 +1826,64 @@ pub fn draw(
             box_chrome,
         )?;
 
-        if !view.query.is_empty() {
+        if b.has_inline_bubble {
+            draw_panel_progress_bubble(cr, b, view, material, None, box_chrome)?;
+        }
+
+        let query_alpha = if b.windowed {
+            if view.query.is_empty() {
+                0.0
+            } else {
+                smoothstep(0.15, 0.85, q_mix).max(if q_mix <= 0.001 { 1.0 } else { 0.0 })
+            }
+        } else if view.query.is_empty() {
+            0.0
+        } else {
+            box_chrome
+        };
+        if !view.query.is_empty() && query_alpha > 0.005 {
             let bar_x = -b.width / 2.0 + 18.0;
-            let bar_y = top + 40.0;
+            let bar_y = top + 40.0 + if b.has_inline_bubble { BUBBLE_HEADER_EXTRA } else { 0.0 };
             let bar_w = b.width - 36.0;
             let bar_h = 28.0;
-            if box_chrome < 1.0 {
-                cr.save()?;
-                cr.rectangle(bar_x - 2.0, bar_y - 2.0, bar_w + 4.0, bar_h + 4.0);
-                cr.clip();
-                cr.push_group();
-            }
-            rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, 8.0);
-            color(cr, p.recessed_fill(), material.opacity(0.60, 0.76));
-            cr.fill_preserve()?;
-            cr.set_line_width(if view.high_contrast { 1.2 } else { 0.8 });
-            color(
+            with_scratch_group(
                 cr,
-                p.capsule_border,
-                if view.high_contrast { 0.85 } else { 0.28 },
-            );
-            cr.stroke()?;
+                bar_x - 2.0,
+                bar_y - 2.0,
+                bar_w + 4.0,
+                bar_h + 4.0,
+                query_alpha,
+                |cr| {
+                    rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, 8.0);
+                    color(cr, p.recessed_fill(), material.opacity(0.60, 0.76));
+                    cr.fill_preserve()?;
+                    cr.set_line_width(if view.high_contrast { 1.2 } else { 0.8 });
+                    color(
+                        cr,
+                        p.capsule_border,
+                        if view.high_contrast { 0.85 } else { 0.28 },
+                    );
+                    cr.stroke()?;
 
-            let path = text_layout(cr, view.query, 13.0, false);
-            add_suggestion(&path, view.query, view.suggestion, p);
-            path.set_ellipsize(if view.suggestion.is_empty() {
-                EllipsizeMode::Start
-            } else {
-                EllipsizeMode::Middle
-            });
-            label(
-                cr,
-                &path,
-                bar_x + 11.0,
-                bar_y + bar_h / 2.0,
-                bar_w - 22.0,
-                p.text_capsule,
-                1.0,
-            );
-            if box_chrome < 1.0 {
-                cr.pop_group_to_source()?;
-                cr.paint_with_alpha(box_chrome)?;
-                cr.restore()?;
-            }
+                    let path = text_layout(cr, view.query, 13.0, false);
+                    add_suggestion(&path, view.query, view.suggestion, p);
+                    path.set_ellipsize(if view.suggestion.is_empty() {
+                        EllipsizeMode::Start
+                    } else {
+                        EllipsizeMode::Middle
+                    });
+                    label(
+                        cr,
+                        &path,
+                        bar_x + 11.0,
+                        bar_y + bar_h / 2.0,
+                        bar_w - 22.0,
+                        p.text_capsule,
+                        1.0,
+                    );
+                    Ok(())
+                },
+            )?;
         }
 
         if !settled {
@@ -1272,9 +1896,18 @@ pub fn draw(
             )?;
         }
 
-        if let Some((thumb_top, height)) = b.thumb(grid.first, grid.total) {
+        if !drew_inline_loading
+            && let Some((thumb_top, height)) = b.thumb(grid.first, grid.total)
+        {
             let track_x = b.width / 2.0 - 10.0;
-            rounded_rect(cr, track_x, b.grid_top() + 4.0, 4.0, GRID_H - 8.0, 2.0);
+            rounded_rect(
+                cr,
+                track_x,
+                b.grid_top() + 4.0,
+                4.0,
+                (b.grid_body_h() - 8.0).max(26.0),
+                2.0,
+            );
             color(
                 cr,
                 p.divider,
@@ -1324,7 +1957,7 @@ pub fn draw(
         }
     }
 
-    if !settled {
+    if !settled && !b.windowed && !b.shell_handled {
         let prev_tol = cr.tolerance();
         cr.set_tolerance(0.35);
         draw_outer_rim(cr, b, view.high_contrast, p)?;
@@ -1332,16 +1965,33 @@ pub fn draw(
         cr.set_tolerance(prev_tol);
     }
 
-    let mask = if material.uses_compositor_blur() {
+    let mask = if !b.shell_handled && material.uses_compositor_blur() {
         b.blur_region()?
     } else {
         Region::create()
     };
-    if ring_chrome > 0.0
-        && (!view.title.is_empty() || !view.query.is_empty() || !view.status.is_empty())
+    if b.has_floating_bubble {
+        draw_panel_progress_bubble(cr, b, view, material, Some(&mask), 0.0)?;
+    }
+    if !b.shell_handled
+        && ring_chrome > 0.0
+        && (!view.title.is_empty()
+            || !view.query.is_empty()
+            || !view.status.is_empty()
+            || !view.drives.is_empty()
+            || view.progress.is_some())
     {
         let capsule_blur = (ring_chrome > 0.5).then_some(&mask);
-        draw_captions(cr, b.cx, b.cy, b.scale, view, capsule_blur, ring_chrome)?;
+        draw_captions_inner(
+            cr,
+            b.cx,
+            b.cy,
+            b.scale,
+            view,
+            capsule_blur,
+            ring_chrome,
+            !b.has_floating_bubble,
+        )?;
     }
     cr.restore()?;
     Ok(mask)
@@ -1394,7 +2044,7 @@ fn draw_list_row(
     }
 
     if draw_card && let Some(face) = slot.faces.last() {
-        let tint = view.item_accent(face.item.icon);
+        let (tint, _) = view.item_accent_mixed(&face.item, slot.accent_mix(), pressed);
         let fill_alpha = if pressed {
             0.27
         } else {
@@ -1445,10 +2095,13 @@ fn draw_list_row(
         }
         let item = &face.item;
         if departing_icon_alpha > 0.01 {
-            draw_icon_plate_tinted(
+            let (tint, tint_transitioning) =
+                view.item_accent_mixed(item, slot.accent_mix(), pressed);
+            draw_icon_plate_live(
                 cr,
                 item,
-                view.item_accent(item.icon),
+                tint,
+                tint_transitioning,
                 lerp(-9.0, 0.0, bounds.t),
                 32.0,
                 20.0,
@@ -1498,7 +2151,7 @@ fn draw_list_row(
             let dot_alpha = smoothstep(0.45, 0.85, bounds.list_t) * alpha;
             if dot_alpha > 0.01 {
                 let dot_x = row.width / 2.0 - 16.0;
-                let tint = view.item_accent(item.icon);
+                let (tint, _) = view.item_accent_mixed(item, slot.accent_mix(), pressed);
                 cr.new_sub_path();
                 cr.arc(dot_x, 0.0, 3.6, 0.0, TAU);
                 color(cr, tint, (if view.high_contrast { 1.0 } else { 0.92 }) * dot_alpha);
@@ -1518,31 +2171,35 @@ pub fn draw_list(
     if b.scale <= 0.0 {
         return Ok(Region::create());
     }
+    let _raster_guard = RasterScaleGuard::new(b.settled_scale);
     let p = view.palette;
     let material = Material::for_view(view);
-    let settled = b.t >= 0.9999 && b.hole == 0.0 && b.list_t >= 0.9999 && b.list_rows_settled;
+    let settled =
+        !b.shell_handled && b.t >= 0.9999 && b.hole == 0.0 && b.list_t >= 0.9999 && b.list_rows_settled;
     cr.save()?;
+    configure_crisp_context(cr);
     cr.translate(b.cx, b.cy);
     cr.scale(b.scale, b.scale);
 
-    if material.uses_backdrop()
-        && let Some(bd) = view.backdrop
-    {
-        b.path(cr);
-        bd.paint_clipped(cr, 1.0)?;
-        cr.new_path();
-    }
-    if settled {
-        draw_settled_box_shell_cached(cr, b, material, view.high_contrast, p)?;
-    } else {
-        draw_box_shadow(cr, b, p, true)?;
-        let prev_tol = cr.tolerance();
-        cr.set_tolerance(0.35);
-        draw_box_glass(cr, b, material, p)?;
-        cr.set_tolerance(prev_tol);
+    if !b.shell_handled {
+        if settled {
+            draw_settled_box_shell_cached(cr, b, material, view.high_contrast, p)?;
+        } else {
+            if !b.windowed {
+                draw_box_shadow(cr, b, p, true)?;
+            }
+            let prev_tol = cr.tolerance();
+            cr.set_tolerance(0.35);
+            draw_box_glass(cr, b, material, p)?;
+            cr.set_tolerance(prev_tol);
+        }
     }
 
-    let ring_chrome = (1.0 - b.t / 0.28).clamp(0.0, 1.0);
+    let ring_chrome = if b.windowed {
+        0.0
+    } else {
+        (1.0 - b.t / 0.28).clamp(0.0, 1.0)
+    };
     if ring_chrome > 0.0 {
         cr.save()?;
         b.path(cr);
@@ -1584,49 +2241,53 @@ pub fn draw_list(
             box_chrome,
         )?;
 
+        if b.has_inline_bubble {
+            draw_panel_progress_bubble(cr, b, view, material, None, box_chrome)?;
+        }
+
         if !view.query.is_empty() {
             let bar_x = -b.width / 2.0 + 18.0;
-            let bar_y = top + 40.0;
+            let bar_y = top + 40.0 + if b.has_inline_bubble { BUBBLE_HEADER_EXTRA } else { 0.0 };
             let bar_w = b.width - 36.0;
             let bar_h = 28.0;
-            if box_chrome < 1.0 {
-                cr.save()?;
-                cr.rectangle(bar_x - 2.0, bar_y - 2.0, bar_w + 4.0, bar_h + 4.0);
-                cr.clip();
-                cr.push_group();
-            }
-            rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, 8.0);
-            color(cr, p.recessed_fill(), material.opacity(0.60, 0.76));
-            cr.fill_preserve()?;
-            cr.set_line_width(if view.high_contrast { 1.2 } else { 0.8 });
-            color(
+            with_scratch_group(
                 cr,
-                p.capsule_border,
-                if view.high_contrast { 0.85 } else { 0.28 },
-            );
-            cr.stroke()?;
+                bar_x - 2.0,
+                bar_y - 2.0,
+                bar_w + 4.0,
+                bar_h + 4.0,
+                box_chrome,
+                |cr| {
+                    rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, 8.0);
+                    color(cr, p.recessed_fill(), material.opacity(0.60, 0.76));
+                    cr.fill_preserve()?;
+                    cr.set_line_width(if view.high_contrast { 1.2 } else { 0.8 });
+                    color(
+                        cr,
+                        p.capsule_border,
+                        if view.high_contrast { 0.85 } else { 0.28 },
+                    );
+                    cr.stroke()?;
 
-            let path = text_layout(cr, view.query, 13.0, false);
-            add_suggestion(&path, view.query, view.suggestion, p);
-            path.set_ellipsize(if view.suggestion.is_empty() {
-                EllipsizeMode::Start
-            } else {
-                EllipsizeMode::Middle
-            });
-            label(
-                cr,
-                &path,
-                bar_x + 11.0,
-                bar_y + bar_h / 2.0,
-                bar_w - 22.0,
-                p.text_capsule,
-                1.0,
-            );
-            if box_chrome < 1.0 {
-                cr.pop_group_to_source()?;
-                cr.paint_with_alpha(box_chrome)?;
-                cr.restore()?;
-            }
+                    let path = text_layout(cr, view.query, 13.0, false);
+                    add_suggestion(&path, view.query, view.suggestion, p);
+                    path.set_ellipsize(if view.suggestion.is_empty() {
+                        EllipsizeMode::Start
+                    } else {
+                        EllipsizeMode::Middle
+                    });
+                    label(
+                        cr,
+                        &path,
+                        bar_x + 11.0,
+                        bar_y + bar_h / 2.0,
+                        bar_w - 22.0,
+                        p.text_capsule,
+                        1.0,
+                    );
+                    Ok(())
+                },
+            )?;
         }
 
         if !settled {
@@ -1667,7 +2328,7 @@ pub fn draw_list(
         }
     }
 
-    if !settled {
+    if !settled && !b.windowed && !b.shell_handled {
         let prev_tol = cr.tolerance();
         cr.set_tolerance(0.35);
         draw_outer_rim(cr, b, view.high_contrast, p)?;
@@ -1675,16 +2336,33 @@ pub fn draw_list(
         cr.set_tolerance(prev_tol);
     }
 
-    let mask = if material.uses_compositor_blur() {
+    let mask = if !b.shell_handled && material.uses_compositor_blur() {
         b.blur_region()?
     } else {
         Region::create()
     };
-    if ring_chrome > 0.0
-        && (!view.title.is_empty() || !view.query.is_empty() || !view.status.is_empty())
+    if b.has_floating_bubble {
+        draw_panel_progress_bubble(cr, b, view, material, Some(&mask), 0.0)?;
+    }
+    if !b.shell_handled
+        && ring_chrome > 0.0
+        && (!view.title.is_empty()
+            || !view.query.is_empty()
+            || !view.status.is_empty()
+            || !view.drives.is_empty()
+            || view.progress.is_some())
     {
         let capsule_blur = (ring_chrome > 0.5).then_some(&mask);
-        draw_captions(cr, b.cx, b.cy, b.scale, view, capsule_blur, ring_chrome)?;
+        draw_captions_inner(
+            cr,
+            b.cx,
+            b.cy,
+            b.scale,
+            view,
+            capsule_blur,
+            ring_chrome,
+            !b.has_floating_bubble,
+        )?;
     }
     cr.restore()?;
     Ok(mask)
@@ -1811,7 +2489,7 @@ fn step_critical_spring(value: &mut f64, vel: &mut f64, goal: f64, dt: f64, omeg
 
 impl SliderState {
     pub fn new(field: SliderField, initial_value: u8, shortcuts: bool, accent: Rgb) -> Self {
-        let v = initial_value.min(100);
+        let v = initial_value.clamp(field.min(), field.max());
         Self {
             field,
             value: v,
@@ -1832,15 +2510,17 @@ impl SliderState {
     }
 
     pub fn set_dragged(&mut self, value: u8, exact: f64, overshoot: f64, reduced_motion: bool) {
-        self.value = value.min(100);
-        self.visual_value = exact.clamp(0.0, 100.0);
+        let min = self.field.min();
+        let max = self.field.max();
+        self.value = value.clamp(min, max);
+        self.visual_value = exact.clamp(f64::from(min), f64::from(max));
         self.visual_vel = 0.0;
         self.overshoot = if reduced_motion { 0.0 } else { overshoot };
         self.overshoot_vel = 0.0;
     }
 
     pub fn set_stepped(&mut self, value: u8, reduced_motion: bool) {
-        let v = value.min(100);
+        let v = value.clamp(self.field.min(), self.field.max());
         self.value = v;
         if reduced_motion {
             self.visual_value = f64::from(v);
@@ -1851,7 +2531,9 @@ impl SliderState {
     }
 
     pub fn step_by(&mut self, delta: i16, reduced_motion: bool) -> bool {
-        let next = (i16::from(self.value) + delta).clamp(0, 100) as u8;
+        let min = i16::from(self.field.min());
+        let max = i16::from(self.field.max());
+        let next = (i16::from(self.value) + delta).clamp(min, max) as u8;
         if next == self.value {
             return false;
         }
@@ -2082,7 +2764,7 @@ fn draw_color_sv_cached(
     h: f64,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
-    let (sx, sy) = surface_device_scale(cr);
+    let (sx, sy) = raster_device_scale(cr);
     // Quantize hue to 0.1° (3600 steps) so morph frames and SV drags always hit cache.
     let hue_tenths = (hue.rem_euclid(360.0) * 10.0).round() as u32 % 3600;
     let key = ColorSvKey {
@@ -2146,7 +2828,7 @@ fn draw_color_hue_cached(
     border: Rgb,
     alpha: f64,
 ) -> Result<(), cairo::Error> {
-    let (sx, sy) = surface_device_scale(cr);
+    let (sx, sy) = raster_device_scale(cr);
     let key = ColorHueKey {
         w: w.to_bits(),
         h: h.to_bits(),
@@ -2203,31 +2885,34 @@ pub fn draw_input(
     if b.scale <= 0.0 {
         return Ok(Region::create());
     }
+    let _raster_guard = RasterScaleGuard::new(b.settled_scale);
     let p = view.palette;
     let material = Material::for_view(view);
-    let settled = b.t >= 0.9999 && b.hole == 0.0 && b.input_t >= 0.9999;
+    let settled = !b.shell_handled && b.t >= 0.9999 && b.hole == 0.0 && b.input_t >= 0.9999;
     cr.save()?;
+    configure_crisp_context(cr);
     cr.translate(b.cx, b.cy);
     cr.scale(b.scale, b.scale);
 
-    if material.uses_backdrop()
-        && let Some(bd) = view.backdrop
-    {
-        b.path(cr);
-        bd.paint_clipped(cr, 1.0)?;
-        cr.new_path();
-    }
-    if settled {
-        draw_settled_box_shell_cached(cr, b, material, view.high_contrast, p)?;
-    } else {
-        draw_box_shadow(cr, b, p, true)?;
-        let prev_tol = cr.tolerance();
-        cr.set_tolerance(0.35);
-        draw_box_glass(cr, b, material, p)?;
-        cr.set_tolerance(prev_tol);
+    if !b.shell_handled {
+        if settled {
+            draw_settled_box_shell_cached(cr, b, material, view.high_contrast, p)?;
+        } else {
+            if !b.windowed {
+                draw_box_shadow(cr, b, p, true)?;
+            }
+            let prev_tol = cr.tolerance();
+            cr.set_tolerance(0.35);
+            draw_box_glass(cr, b, material, p)?;
+            cr.set_tolerance(prev_tol);
+        }
     }
 
-    let ring_chrome = (1.0 - b.t / 0.28).clamp(0.0, 1.0);
+    let ring_chrome = if b.windowed {
+        0.0
+    } else {
+        (1.0 - b.t / 0.28).clamp(0.0, 1.0)
+    };
     if ring_chrome > 0.0 {
         cr.save()?;
         b.path(cr);
@@ -2260,9 +2945,9 @@ pub fn draw_input(
             let ring_x = ITEM_RADIUS * angle.cos();
             let ring_y = ITEM_RADIUS * angle.sin();
             let index = slot.grid_index();
-            let gx = LEFT + (index % GRID_COLUMNS) as f64 * CELL_W + CELL_W / 2.0 - WIDTH / 2.0;
-            let gy = b.header + ((index / GRID_COLUMNS) as f64 + 0.5) * CELL_H
-                - (b.header + GRID_H + FOOTER) * 0.5;
+            let (cw, ch) = b.grid_cell_size();
+            let gx = LEFT + (index % b.grid_cols) as f64 * cw + cw * 0.5 - b.width * 0.5;
+            let gy = b.grid_top() + (index / b.grid_cols) as f64 * ch + ch * 0.5;
             let right_pad = if has_scrollbar { 20.0 } else { 14.0 };
             let rx = (14.0 - right_pad) * 0.5;
             let ry = b.header + (index as f64 + 0.5) * LIST_ROW_H
@@ -2308,10 +2993,13 @@ pub fn draw_input(
                     let icon_y = lerp(-9.0, -15.0, b.box_t);
                     let label_y = lerp(16.5, 19.5, b.box_t);
                     let label_w = lerp(84.0, CELL_W - 20.0, b.box_t);
-                    draw_icon_plate_tinted(
+                    let (tint, tint_transitioning) =
+                        view.item_accent_mixed(&face.item, slot.accent_mix(), false);
+                    draw_icon_plate_live(
                         cr,
                         &face.item,
-                        view.item_accent(face.item.icon),
+                        tint,
+                        tint_transitioning,
                         icon_y,
                         plate,
                         icon_size,
@@ -2376,6 +3064,10 @@ pub fn draw_input(
             cr.set_line_width(1.2);
             color(cr, p.text_primary, 0.55 * chrome);
             cr.stroke()?;
+        }
+
+        if b.has_inline_bubble {
+            draw_panel_progress_bubble(cr, b, view, material, None, chrome)?;
         }
 
         if !settled {
@@ -2649,7 +3341,7 @@ pub fn draw_input(
         )?;
     }
 
-    if !settled {
+    if !settled && !b.windowed && !b.shell_handled {
         let prev_tol = cr.tolerance();
         cr.set_tolerance(0.35);
         draw_outer_rim(cr, b, view.high_contrast, p)?;
@@ -2657,16 +3349,33 @@ pub fn draw_input(
         cr.set_tolerance(prev_tol);
     }
 
-    let mask = if material.uses_compositor_blur() {
+    let mask = if !b.shell_handled && material.uses_compositor_blur() {
         b.blur_region()?
     } else {
         Region::create()
     };
-    if ring_chrome > 0.0
-        && (!view.title.is_empty() || !view.query.is_empty() || !view.status.is_empty())
+    if b.has_floating_bubble {
+        draw_panel_progress_bubble(cr, b, view, material, Some(&mask), 0.0)?;
+    }
+    if !b.shell_handled
+        && ring_chrome > 0.0
+        && (!view.title.is_empty()
+            || !view.query.is_empty()
+            || !view.status.is_empty()
+            || !view.drives.is_empty()
+            || view.progress.is_some())
     {
         let capsule_blur = (ring_chrome > 0.5).then_some(&mask);
-        draw_captions(cr, b.cx, b.cy, b.scale, view, capsule_blur, ring_chrome)?;
+        draw_captions_inner(
+            cr,
+            b.cx,
+            b.cy,
+            b.scale,
+            view,
+            capsule_blur,
+            ring_chrome,
+            !b.has_floating_bubble,
+        )?;
     }
     cr.restore()?;
     Ok(mask)
@@ -2681,31 +3390,34 @@ pub fn draw_slider(
     if b.scale <= 0.0 {
         return Ok(Region::create());
     }
+    let _raster_guard = RasterScaleGuard::new(b.settled_scale);
     let p = view.palette;
     let material = Material::for_view(view);
-    let settled = b.t >= 0.9999 && b.hole == 0.0 && b.input_t >= 0.9999;
+    let settled = !b.shell_handled && b.t >= 0.9999 && b.hole == 0.0 && b.input_t >= 0.9999;
     cr.save()?;
+    configure_crisp_context(cr);
     cr.translate(b.cx, b.cy);
     cr.scale(b.scale, b.scale);
 
-    if material.uses_backdrop()
-        && let Some(bd) = view.backdrop
-    {
-        b.path(cr);
-        bd.paint_clipped(cr, 1.0)?;
-        cr.new_path();
-    }
-    if settled {
-        draw_settled_box_shell_cached(cr, b, material, view.high_contrast, p)?;
-    } else {
-        draw_box_shadow(cr, b, p, true)?;
-        let prev_tol = cr.tolerance();
-        cr.set_tolerance(0.35);
-        draw_box_glass(cr, b, material, p)?;
-        cr.set_tolerance(prev_tol);
+    if !b.shell_handled {
+        if settled {
+            draw_settled_box_shell_cached(cr, b, material, view.high_contrast, p)?;
+        } else {
+            if !b.windowed {
+                draw_box_shadow(cr, b, p, true)?;
+            }
+            let prev_tol = cr.tolerance();
+            cr.set_tolerance(0.35);
+            draw_box_glass(cr, b, material, p)?;
+            cr.set_tolerance(prev_tol);
+        }
     }
 
-    let ring_chrome = (1.0 - b.t / 0.28).clamp(0.0, 1.0);
+    let ring_chrome = if b.windowed {
+        0.0
+    } else {
+        (1.0 - b.t / 0.28).clamp(0.0, 1.0)
+    };
     if ring_chrome > 0.0 {
         cr.save()?;
         b.path(cr);
@@ -2755,10 +3467,10 @@ pub fn draw_slider(
             (if slider.dragging { 0.78 } else { 0.52 }) * chrome,
         );
         cr.stroke()?;
-        let pct_text = format!("{}%", slider.value);
+        let value_text = slider.field.format_value(slider.value);
         draw_cached_centered_text(
             cr,
-            &pct_text,
+            &value_text,
             12.5,
             true,
             (px + pill_w * 0.5, py + pill_h * 0.5),
@@ -2767,6 +3479,10 @@ pub fn draw_slider(
             p.text_shadow,
             chrome,
         )?;
+
+        if b.has_inline_bubble {
+            draw_panel_progress_bubble(cr, b, view, material, None, chrome)?;
+        }
 
         if !settled {
             draw_soft_divider(
@@ -2782,7 +3498,9 @@ pub fn draw_slider(
         let track_r = th * 0.5;
         let track_shift = slider.overshoot * 0.35;
         let track_x = tx + track_shift;
-        let frac = (slider.visual_value / 100.0).clamp(0.0, 1.0);
+        let min_f = f64::from(slider.field.min());
+        let span = f64::from(slider.field.max().saturating_sub(slider.field.min()).max(1));
+        let frac = ((slider.visual_value - min_f) / span).clamp(0.0, 1.0);
         let thumb_x = tx + frac * tw + slider.overshoot;
         let thumb_y = ty + th * 0.5;
 
@@ -2810,13 +3528,14 @@ pub fn draw_slider(
             cr.fill()?;
         }
 
-        // Subtle 0/25/50/75/100% tick detents underneath track
+        // Subtle tick detents underneath track
         let tick_top = ty + th + 9.0;
-        for step in 0..=4 {
-            let t = f64::from(step) * 0.25;
+        let ticks = slider.field.tick_count().max(1);
+        for step in 0..=ticks {
+            let t = f64::from(step) / f64::from(ticks);
             let tick_x = track_x + t * tw;
-            let h = if step == 0 || step == 4 { 5.5 } else { 4.0 };
-            let a = if step == 0 || step == 4 { 0.44 } else { 0.28 };
+            let h = if step == 0 || step == ticks { 5.5 } else { 4.0 };
+            let a = if step == 0 || step == ticks { 0.44 } else { 0.28 };
             cr.new_path();
             cr.move_to(tick_x, tick_top);
             cr.line_to(tick_x, tick_top + h);
@@ -2840,25 +3559,39 @@ pub fn draw_slider(
             p.text_suggestion,
             0.90 * chrome,
         )?;
-        let max_lay = text_layout(cr, slider.field.max_label(), 10.5, false);
-        max_lay.set_ellipsize(EllipsizeMode::End);
-        max_lay.set_alignment(Alignment::Right);
-        max_lay.set_width((120.0 * f64::from(SCALE)) as i32);
-        let (_, max_h) = max_lay.pixel_size();
-        cr.move_to(track_x + tw - 120.0, lbl_y - f64::from(max_h) * 0.5);
-        color(cr, p.text_suggestion, 0.90 * chrome);
-        pangocairo::functions::show_layout(cr, &max_lay);
-        cr.new_path();
-
-        let hint = if view.high_contrast {
-            Some("High Contrast active")
-        } else if slider.field == SliderField::Blur && view.translucency == 0 {
-            Some("Translucency is 0%")
-        } else if slider.field == SliderField::Blur
-            && view.backdrop.is_none()
-            && view.blur_available
         {
-            Some("Compositor blur (on/off)")
+            thread_local! {
+                static MAX_LBL_CACHE: RefCell<Option<(String, (u64, u64), gtk::pango::Layout)>> =
+                    const { RefCell::new(None) };
+            }
+            let max_text = slider.field.max_label();
+            let scale_key = raster_device_scale(cr);
+            let scale_bits = (scale_key.0.to_bits(), scale_key.1.to_bits());
+            let layout = MAX_LBL_CACHE.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if let Some((cached_text, cached_scale, cached_layout)) = slot.as_ref()
+                    && cached_text == max_text
+                    && *cached_scale == scale_bits
+                {
+                    return cached_layout.clone();
+                }
+                let l = text_layout(cr, max_text, 10.5, false);
+                l.set_width(120 * gtk::pango::SCALE);
+                l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                l.set_alignment(gtk::pango::Alignment::Right);
+                *slot = Some((max_text.to_owned(), scale_bits, l.clone()));
+                l
+            });
+            pangocairo::functions::update_layout(cr, &layout);
+            let (_, lh) = layout.pixel_size();
+            cr.move_to(track_x + tw - 120.0, lbl_y - f64::from(lh) * 0.5);
+            color(cr, p.text_suggestion, 0.90 * chrome);
+            pangocairo::functions::show_layout(cr, &layout);
+            cr.new_path();
+        }
+
+        let hint = if view.high_contrast && slider.field.is_appearance() {
+            Some("High Contrast active")
         } else {
             None
         };
@@ -2932,7 +3665,7 @@ pub fn draw_slider(
         )?;
     }
 
-    if !settled {
+    if !settled && !b.windowed && !b.shell_handled {
         let prev_tol = cr.tolerance();
         cr.set_tolerance(0.35);
         draw_outer_rim(cr, b, view.high_contrast, p)?;
@@ -2940,16 +3673,33 @@ pub fn draw_slider(
         cr.set_tolerance(prev_tol);
     }
 
-    let mask = if material.uses_compositor_blur() {
+    let mask = if !b.shell_handled && material.uses_compositor_blur() {
         b.blur_region()?
     } else {
         Region::create()
     };
-    if ring_chrome > 0.0
-        && (!view.title.is_empty() || !view.query.is_empty() || !view.status.is_empty())
+    if b.has_floating_bubble {
+        draw_panel_progress_bubble(cr, b, view, material, Some(&mask), 0.0)?;
+    }
+    if !b.shell_handled
+        && ring_chrome > 0.0
+        && (!view.title.is_empty()
+            || !view.query.is_empty()
+            || !view.status.is_empty()
+            || !view.drives.is_empty()
+            || view.progress.is_some())
     {
         let capsule_blur = (ring_chrome > 0.5).then_some(&mask);
-        draw_captions(cr, b.cx, b.cy, b.scale, view, capsule_blur, ring_chrome)?;
+        draw_captions_inner(
+            cr,
+            b.cx,
+            b.cy,
+            b.scale,
+            view,
+            capsule_blur,
+            ring_chrome,
+            !b.has_floating_bubble,
+        )?;
     }
     cr.restore()?;
     Ok(mask)
@@ -2966,6 +3716,9 @@ mod tests {
                 icon: Icon::Folder,
                 active: false,
                 pixbuf: None,
+                monochrome_icon: false,
+                accent: None,
+                mark: None,
             })
             .collect()
     }
@@ -3052,10 +3805,13 @@ mod tests {
                 high_contrast: true,
                 solid: true,
                 translucency: 60,
-                blur: 20,
+                blur: true,
                 blur_available: false,
-                backdrop: None,
                 loading_accent: None,
+                focus_item_accent: false,
+                staging_badge: None,
+                progress: None,
+                drives: &[],
             };
             draw(
                 &Context::new(&image).unwrap(),
@@ -3151,10 +3907,13 @@ mod tests {
                 high_contrast: true,
                 solid: false,
                 translucency: 60,
-                blur: 20,
+                blur: true,
                 blur_available: true,
-                backdrop: None,
                 loading_accent: None,
+                focus_item_accent: false,
+                staging_badge: None,
+                progress: None,
+                drives: &[],
             };
             draw(&cr, bounds, &view, &grid).unwrap();
             drop(cr);
@@ -3236,10 +3995,13 @@ mod tests {
             high_contrast: false,
             solid: true,
             translucency: 60,
-            blur: 20,
+            blur: true,
             blur_available: false,
-            backdrop: None,
             loading_accent: None,
+            focus_item_accent: false,
+            staging_badge: None,
+            progress: None,
+            drives: &[],
         };
         let grid = GridState {
             first: 0,
@@ -3368,10 +4130,13 @@ mod tests {
                 high_contrast: false,
                 solid: false,
                 translucency: 60,
-                blur: 20,
+                blur: true,
                 blur_available: true,
-                backdrop: None,
                 loading_accent: None,
+                focus_item_accent: false,
+                staging_badge: None,
+                progress: None,
+                drives: &[],
             };
             let region = draw_input(&cr, bounds, &view, &input).unwrap();
             assert!(!region.is_empty());
@@ -3450,10 +4215,13 @@ mod tests {
                 high_contrast: false,
                 solid: false,
                 translucency: 60,
-                blur: 20,
+                blur: true,
                 blur_available: true,
-                backdrop: None,
                 loading_accent: None,
+                focus_item_accent: false,
+                staging_badge: None,
+                progress: None,
+                drives: &[],
             };
             let region = draw_list(&cr, bounds, &view, &list).unwrap();
             assert!(!region.is_empty());
@@ -3568,10 +4336,13 @@ mod tests {
                 high_contrast: false,
                 solid: true,
                 translucency: 60,
-                blur: 20,
+                blur: true,
                 blur_available: false,
-                backdrop: None,
                 loading_accent: None,
+                focus_item_accent: false,
+                staging_badge: None,
+                progress: None,
+                drives: &[],
             };
             draw(&cr, bounds, &view, &grid).unwrap();
             drop(cr);
@@ -3640,10 +4411,13 @@ mod tests {
             high_contrast: false,
             solid: false,
             translucency: 60,
-            blur: 20,
+            blur: true,
             blur_available: true,
-            backdrop: None,
             loading_accent: None,
+            focus_item_accent: false,
+            staging_badge: None,
+            progress: None,
+            drives: &[],
         };
         let region = draw_input(&cr, bounds, &view, &input).unwrap();
         assert!(!region.is_empty());
@@ -3862,10 +4636,13 @@ mod tests {
                 high_contrast: false,
                 solid: false,
                 translucency: 60,
-                blur: 20,
+                blur: true,
                 blur_available: true,
-                backdrop: None,
                 loading_accent: None,
+                focus_item_accent: false,
+                staging_badge: None,
+                progress: None,
+                drives: &[],
             };
             draw(&cr, bounds, &view, &grid).unwrap();
         }
@@ -3919,10 +4696,13 @@ mod tests {
                 high_contrast: false,
                 solid: false,
                 translucency: 60,
-                blur: 20,
+                blur: true,
                 blur_available: true,
-                backdrop: None,
                 loading_accent: None,
+                focus_item_accent: false,
+                staging_badge: None,
+                progress: None,
+                drives: &[],
             };
             draw_input(&cr, ibounds, &view, &input).unwrap();
         }
@@ -3967,14 +4747,452 @@ mod tests {
             high_contrast: false,
             solid: false,
             translucency: 70,
-            blur: 20,
+            blur: true,
             blur_available: true,
-            backdrop: None,
             loading_accent: None,
+            focus_item_accent: false,
+            staging_badge: None,
+            progress: None,
+            drives: &[],
         };
         let mask = draw_slider(&cr, bounds, &view, &s).unwrap();
         assert!(!mask.is_empty());
         let (tx, ty, tw, th) = bounds.slider_track_rect();
         assert!(bounds.hit_slider_track((400.0 + tx + tw * 0.5, 300.0 + ty + th * 0.5)));
+
+        // Verify 0..=8 discrete range slider clamps, drags, and renders cleanly
+        let mut recent = SliderState::new(SliderField::FilesRecent, 4, true, palette.accent_files);
+        assert!(recent.step_by(10, true));
+        assert_eq!(recent.value, 8);
+        assert_eq!(recent.visual_value, 8.0);
+        let (mid_val, mid_exact, _) = bounds.slider_drag_value(
+            (400.0 + tx + tw * 0.5, 300.0 + ty + th * 0.5),
+            SliderField::FilesRecent,
+            0.0,
+        );
+        assert_eq!(mid_val, 4);
+        assert!((mid_exact - 4.0).abs() < 0.05);
+        let recent_mask = draw_slider(&cr, bounds, &view, &recent).unwrap();
+        assert!(!recent_mask.is_empty());
+    }
+
+    #[test]
+    fn staged_grid_tiles_and_header_pill_render_within_damage_rect() {
+        let palette = Palette::default();
+        let mut grid_items = items(12);
+        grid_items[0].mark = Some(FileMark::Copy);
+        grid_items[1].mark = Some(FileMark::Cut);
+        grid_items[2].mark = Some(FileMark::Delete);
+        grid_items[3].mark = Some(FileMark::Selected);
+
+        let mut motion = Motion::default();
+        motion.set_box(true);
+        motion.set_staging(true, true);
+        motion.update(grid_items, Some(0), true);
+        for _ in 0..45 {
+            motion.advance(1.0 / 60.0);
+        }
+        let bounds = Bounds::new((900.0, 900.0), (450.0, 450.0), true, &motion);
+        let dmg = bounds.damage_rect();
+        let grid = GridState {
+            first: 0,
+            total: 24,
+            selected: Some(0),
+            shortcuts: true,
+            dragging_thumb: false,
+        };
+        let mut surf = ImageSurface::create(Format::ARgb32, 900, 900).unwrap();
+        {
+            let cr = Context::new(&surf).unwrap();
+            let view = View {
+                motion: &motion,
+                palette: &palette,
+                count: 12,
+                pressed: None,
+                title: "Files",
+                query: "~/Downloads/",
+                suggestion: "",
+                status: "Ready to move 3 items · Ctrl+V paste · Ctrl+Q clear",
+                page: None,
+                high_contrast: false,
+                solid: false,
+                translucency: 70,
+                blur: true,
+                blur_available: true,
+                loading_accent: Some(palette.accent_files),
+                focus_item_accent: false,
+                staging_badge: Some(StagingBadge {
+                    mark: FileMark::Cut,
+                    label: "Move 3",
+                }),
+                progress: None,
+                drives: &[],
+            };
+            let mask = draw(&cr, bounds, &view, &grid).unwrap();
+            assert!(!mask.is_empty());
+        }
+        let stride = surf.stride() as usize;
+        let data = surf.data().unwrap();
+        let mut painted = 0usize;
+        for py in 0..900 {
+            let row = py as usize * stride;
+            for px in 0..900 {
+                if data[row + px as usize * 4 + 3] != 0 {
+                    painted += 1;
+                    assert!(
+                        px >= dmg.x()
+                            && py >= dmg.y()
+                            && px < dmg.x() + dmg.width()
+                            && py < dmg.y() + dmg.height(),
+                        "staged grid pixel ({px},{py}) escaped damage {dmg:?}"
+                    );
+                }
+            }
+        }
+        assert!(painted > 1000);
+    }
+
+    #[test]
+    fn windowed_bounds_fills_window_reflows_grid_and_renders_inline_loading_and_drag_icon() {
+        let palette = Palette::default();
+        assert_eq!(windowed_grid_dimensions((WINDOW_DEFAULT_W, WINDOW_DEFAULT_H), 1.0), (4, 3));
+        assert_eq!(windowed_grid_dimensions((760.0, 580.0), 1.0), (5, 4));
+        assert_eq!(windowed_grid_dimensions((360.0, 340.0), 1.0), (2, 2));
+
+        let mut motion = Motion::default();
+        motion.set_windowed(true, false);
+        motion.set_box(true);
+        let items: Vec<Item> = (0..15)
+            .map(|i| Item {
+                label: format!("Folder {i}"),
+                icon: Icon::Folder,
+                pixbuf: None,
+                monochrome_icon: false,
+                accent: None,
+                active: false,
+                mark: None,
+            })
+            .collect();
+        motion.update(items, Some(0), false);
+
+        let b = Bounds::new_windowed((760.0, 580.0), false, &motion, 1.0);
+        assert!(b.windowed);
+        assert_eq!(b.grid_cols, 5);
+        assert_eq!(b.grid_rows, 4);
+        assert_eq!(b.radius, 0.0);
+        assert_eq!(b.width, 760.0);
+        assert_eq!(b.height, 580.0);
+        let blur = b.blur_region().unwrap();
+        assert_eq!(blur.num_rectangles(), 1);
+        assert_eq!(blur.rectangle(0), RectangleInt::new(0, 0, 760, 580));
+
+        // Tile 0 hits in top-left cell; header clicks do not hit tiles.
+        let (cw, ch) = b.grid_cell_size();
+        let tile0_pos = (
+            b.cx + (LEFT + cw * 0.5 - b.width * 0.5),
+            b.cy + (b.grid_top() + ch * 0.5),
+        );
+        assert_eq!(b.hit(tile0_pos, &motion), Some(0));
+        assert_eq!(b.hit((b.cx, 12.0), &motion), None);
+
+        // Smoke render normal windowed grid and windowed inline 3D loading.
+        let surf = ImageSurface::create(Format::ARgb32, 760, 580).unwrap();
+        let cr = Context::new(&surf).unwrap();
+        let grid = GridState {
+            first: 0,
+            total: 15,
+            selected: Some(0),
+            shortcuts: true,
+            dragging_thumb: false,
+        };
+        fn make_view<'a>(motion: &'a Motion, palette: &'a Palette) -> View<'a> {
+            View {
+                motion,
+                palette,
+                count: 15,
+                pressed: None,
+                title: "Files",
+                query: "",
+                suggestion: "",
+                status: "/home/user",
+                page: None,
+                high_contrast: false,
+                solid: false,
+                translucency: 70,
+                blur: true,
+                blur_available: true,
+                loading_accent: Some(palette.accent_files),
+                focus_item_accent: false,
+                staging_badge: None,
+                progress: None,
+                drives: &[],
+            }
+        }
+        assert!(!draw(&cr, b, &make_view(&motion, &palette), &grid).unwrap().is_empty());
+
+        motion.set_loading(true, true);
+        motion.advance(1.0 / 60.0);
+        assert!(!draw(&cr, b, &make_view(&motion, &palette), &grid).unwrap().is_empty());
+
+        // Drag icon surface renders cleanly for single and multi-file drags.
+        let single = render_file_drag_icon(&palette, Icon::File, "report.pdf", 1, false, 1)
+            .expect("single drag icon");
+        assert!(single.width() > 80 && single.height() > 40);
+        let multi = render_file_drag_icon(&palette, Icon::Folder, "Photos", 4, false, 2)
+            .expect("multi drag icon");
+        assert!(multi.width() > single.width());
+    }
+
+    #[test]
+    fn progress_bubble_layout_and_rendering_in_grid_windowed_list_input_and_circle() {
+        let palette = Palette::default();
+        fn make_pb<'a>(
+            motion: &Motion,
+            accent: Rgb,
+            slot: &'a Cell<Option<(f64, f64, f64, f64)>>,
+        ) -> ProgressBar<'a> {
+            ProgressBar {
+                title: "Copying 5 items",
+                fraction: Some(motion.progress_visual()),
+                phase: motion.progress_phase(),
+                label: "640 MB / 1.2 GB",
+                percent: "53%",
+                accent,
+                full_view: false,
+                bubble_rect: Some(slot),
+            }
+        }
+
+        // 1. Non-windowed Grid across ui_scale 0.6, 1.0, 2.0: inline under header, above tiles.
+        let mut grid_motion = Motion::default();
+        grid_motion.set_box(true);
+        grid_motion.update(items(12), Some(0), false);
+        grid_motion.set_progress(true, Some(0.53), true);
+        grid_motion.advance(0.05);
+        for (ui_scale, size) in [
+            (0.6, (1280.0, 800.0)),
+            (1.0, (1280.0, 800.0)),
+            (2.0, (1920.0, 1280.0)),
+        ] {
+            let b = Bounds::new_scaled_with_options(
+                size,
+                (size.0 * 0.5, size.1 * 0.5),
+                false,
+                &grid_motion,
+                INPUT_H,
+                ui_scale,
+                true,
+            );
+            assert!(b.has_inline_bubble);
+            assert!(!b.has_floating_bubble);
+            let expected = b.bubble_rect().expect("grid bubble rect");
+            let grid_top_abs = b.cy + b.grid_top() * b.scale;
+            let header_text_abs = b.cy + (-b.height * 0.5 + 23.0) * b.scale;
+            assert!(
+                expected.1 > header_text_abs && expected.1 + expected.3 < grid_top_abs,
+                "grid scale={ui_scale}: bubble {expected:?} must sit between header {header_text_abs} and grid_top {grid_top_abs}"
+            );
+
+            let slot = Cell::new(None);
+            let mut surf =
+                ImageSurface::create(Format::ARgb32, size.0 as i32, size.1 as i32).unwrap();
+            {
+                let cr = Context::new(&surf).unwrap();
+                let view = View {
+                    motion: &grid_motion,
+                    palette: &palette,
+                    count: 12,
+                    pressed: None,
+                    title: "Files",
+                    query: "",
+                    suggestion: "",
+                    status: "",
+                    page: None,
+                    high_contrast: false,
+                    solid: false,
+                    translucency: 70,
+                    blur: true,
+                    blur_available: true,
+                    loading_accent: Some(palette.accent_files),
+                    focus_item_accent: false,
+                    staging_badge: None,
+                    progress: Some(make_pb(&grid_motion, palette.accent_wifi, &slot)),
+                    drives: &[],
+                };
+                let grid = GridState {
+                    first: 0,
+                    total: 12,
+                    selected: Some(0),
+                    shortcuts: true,
+                    dragging_thumb: false,
+                };
+                draw(&cr, b, &view, &grid).unwrap();
+            }
+            let drawn = slot.get().expect("grid draw must populate bubble_rect");
+            assert!((drawn.0 - expected.0).abs() < 1e-6);
+            assert!((drawn.1 - expected.1).abs() < 1e-6);
+            assert!((drawn.2 - expected.2).abs() < 1e-6);
+            assert!((drawn.3 - expected.3).abs() < 1e-6);
+
+            let dmg = b.damage_rect();
+            let stride = surf.stride() as usize;
+            let data = surf.data().unwrap();
+            for py in 0..size.1 as i32 {
+                let row = py as usize * stride;
+                for px in 0..size.0 as i32 {
+                    if data[row + px as usize * 4 + 3] != 0 {
+                        assert!(
+                            px >= dmg.x()
+                                && py >= dmg.y()
+                                && px < dmg.x() + dmg.width()
+                                && py < dmg.y() + dmg.height(),
+                            "grid scale={ui_scale}: pixel ({px},{py}) escaped {dmg:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Windowed Grid (plain & with query): bubble directly under header, no overlap.
+        let mut win_motion = Motion::default();
+        win_motion.set_windowed(true, false);
+        win_motion.set_box(true);
+        win_motion.update(items(12), Some(0), false);
+        win_motion.set_progress(true, Some(0.53), true);
+        win_motion.advance(0.05);
+        for has_query in [false, true] {
+            win_motion.set_query_bar(has_query, false);
+            let b = Bounds::new_windowed_with_bubble(
+                (760.0, 580.0),
+                has_query,
+                &win_motion,
+                1.0,
+                true,
+            );
+            assert!(b.has_inline_bubble);
+            let expected = b.bubble_rect().expect("windowed bubble rect");
+            let grid_top_abs = b.cy + b.grid_top() * b.scale;
+            assert!(
+                expected.0 >= 0.0
+                    && expected.0 + expected.2 <= 760.0
+                    && expected.1 > 23.0
+                    && expected.1 + expected.3 < grid_top_abs,
+                "windowed has_query={has_query}: bubble {expected:?} must sit under header and above grid_top {grid_top_abs}"
+            );
+            let slot = Cell::new(None);
+            let surf = ImageSurface::create(Format::ARgb32, 760, 580).unwrap();
+            let cr = Context::new(&surf).unwrap();
+            let view = View {
+                motion: &win_motion,
+                palette: &palette,
+                count: 12,
+                pressed: None,
+                title: "Files",
+                query: if has_query { "~/Downloads/" } else { "" },
+                suggestion: "",
+                status: "",
+                page: None,
+                high_contrast: false,
+                solid: false,
+                translucency: 70,
+                blur: true,
+                blur_available: true,
+                loading_accent: Some(palette.accent_files),
+                focus_item_accent: false,
+                staging_badge: None,
+                progress: Some(make_pb(&win_motion, palette.accent_wifi, &slot)),
+                drives: &[],
+            };
+            let grid = GridState {
+                first: 0,
+                total: 12,
+                selected: Some(0),
+                shortcuts: true,
+                dragging_thumb: false,
+            };
+            draw(&cr, b, &view, &grid).unwrap();
+            let drawn = slot.get().expect("windowed draw must populate bubble_rect");
+            assert!((drawn.0 - expected.0).abs() < 1e-6);
+            assert!((drawn.1 - expected.1).abs() < 1e-6);
+        }
+
+        // 3. Non-windowed List and Input float the bubble cleanly above the panel within damage.
+        let mut list_motion = Motion::default();
+        list_motion.set_list(true, 4);
+        list_motion.update(items(4), Some(0), false);
+        list_motion.set_progress(true, Some(0.53), true);
+        list_motion.advance(0.05);
+        let lb = Bounds::new_scaled_with_options(
+            (1000.0, 800.0),
+            (500.0, 400.0),
+            false,
+            &list_motion,
+            INPUT_H,
+            1.0,
+            true,
+        );
+        assert!(lb.has_floating_bubble);
+        let expected_list = lb.bubble_rect().expect("list floating bubble rect");
+        assert!(
+            expected_list.1 + expected_list.3 < lb.cy - lb.height * 0.5 * lb.scale,
+            "list bubble must float strictly above the list panel"
+        );
+        let slot = Cell::new(None);
+        let mut surf = ImageSurface::create(Format::ARgb32, 1000, 800).unwrap();
+        let mask = {
+            let cr = Context::new(&surf).unwrap();
+            let view = View {
+                motion: &list_motion,
+                palette: &palette,
+                count: 4,
+                pressed: None,
+                title: "Settings",
+                query: "",
+                suggestion: "",
+                status: "",
+                page: None,
+                high_contrast: false,
+                solid: false,
+                translucency: 70,
+                blur: true,
+                blur_available: true,
+                loading_accent: Some(palette.accent_custom),
+                focus_item_accent: false,
+                staging_badge: None,
+                progress: Some(make_pb(&list_motion, palette.accent_wifi, &slot)),
+                drives: &[],
+            };
+            let list = ListState {
+                first: 0,
+                total: 4,
+                selected: Some(0),
+                dragging_thumb: false,
+            };
+            draw_list(&cr, lb, &view, &list).unwrap()
+        };
+        let drawn = slot.get().expect("list draw must populate bubble_rect");
+        assert!((drawn.0 - expected_list.0).abs() < 1e-6);
+        assert!((drawn.1 - expected_list.1).abs() < 1e-6);
+        assert!(mask.contains_point(
+            (drawn.0 + drawn.2 * 0.5).round() as i32,
+            (drawn.1 + drawn.3 * 0.5).round() as i32,
+        ));
+        let dmg = lb.damage_rect();
+        let stride = surf.stride() as usize;
+        let data = surf.data().unwrap();
+        for py in 0..800 {
+            let row = py as usize * stride;
+            for px in 0..1000 {
+                if data[row + px as usize * 4 + 3] != 0 {
+                    assert!(
+                        px >= dmg.x()
+                            && py >= dmg.y()
+                            && px < dmg.x() + dmg.width()
+                            && py < dmg.y() + dmg.height(),
+                        "list+bubble pixel ({px},{py}) escaped {dmg:?}"
+                    );
+                }
+            }
+        }
     }
 }

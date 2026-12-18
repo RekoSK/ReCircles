@@ -1,6 +1,7 @@
 use crate::config::{
-    self, AccentColors, AppConfig, AppearanceConfig, CapsuleColors, ColorsConfig, ConfigStore,
-    KeyList, KeybindsConfig, MainMenuEntry, OverflowLayout, RingColors, TextColors,
+    self, AccentColors, AppConfig, AppRenameMode, AppearanceConfig, AppsConfig, CapsuleColors,
+    ColorsConfig, ConfigStore, FileSort, FilesConfig, KeyList, KeybindsConfig, MAX_LAST_OPENED,
+    MainMenuEntry, OverflowLayout, RingColors, TextColors,
 };
 use crate::menu::Mode;
 use crate::ring::Icon;
@@ -53,6 +54,7 @@ impl ColorGroup {
                 ColorField::AccentWindows,
                 ColorField::AccentWifi,
                 ColorField::AccentBluetooth,
+                ColorField::AccentNotifications,
                 ColorField::AccentClipboard,
                 ColorField::AccentCustom,
                 ColorField::AccentAction,
@@ -91,6 +93,7 @@ pub enum ColorField {
     AccentWindows,
     AccentWifi,
     AccentBluetooth,
+    AccentNotifications,
     AccentClipboard,
     AccentCustom,
     AccentAction,
@@ -118,6 +121,7 @@ impl ColorField {
             Self::AccentWindows => "Windows Accent",
             Self::AccentWifi => "Wi-Fi Accent",
             Self::AccentBluetooth => "Bluetooth Accent",
+            Self::AccentNotifications => "Notifications Accent",
             Self::AccentClipboard => "Clipboard Accent",
             Self::AccentCustom => "Custom Accent",
             Self::AccentAction => "Action Accent",
@@ -145,6 +149,7 @@ impl ColorField {
             Self::AccentWindows => "Windows",
             Self::AccentWifi => "Wi-Fi",
             Self::AccentBluetooth => "Bluetooth",
+            Self::AccentNotifications => "Notifications",
             Self::AccentClipboard => "Clipboard",
             Self::AccentCustom => "Custom",
             Self::AccentAction => "Action",
@@ -172,6 +177,7 @@ impl ColorField {
             Self::AccentWindows => &colors.accents.windows,
             Self::AccentWifi => &colors.accents.wifi,
             Self::AccentBluetooth => &colors.accents.bluetooth,
+            Self::AccentNotifications => &colors.accents.notifications,
             Self::AccentClipboard => &colors.accents.clipboard,
             Self::AccentCustom => &colors.accents.custom,
             Self::AccentAction => &colors.accents.action,
@@ -199,6 +205,7 @@ impl ColorField {
             Self::AccentWindows => &mut colors.accents.windows,
             Self::AccentWifi => &mut colors.accents.wifi,
             Self::AccentBluetooth => &mut colors.accents.bluetooth,
+            Self::AccentNotifications => &mut colors.accents.notifications,
             Self::AccentClipboard => &mut colors.accents.clipboard,
             Self::AccentCustom => &mut colors.accents.custom,
             Self::AccentAction => &mut colors.accents.action,
@@ -222,6 +229,20 @@ pub enum KeybindField {
     UndoCompletion,
     ClearQuery,
     Help,
+    FileCopy,
+    FileCut,
+    FilePaste,
+    FileCopyPath,
+    FilePastePath,
+    FileSelect,
+    FileSelectAll,
+    FileClearSelection,
+    FileMarkDelete,
+    FileDelete,
+    FileNew,
+    Rename,
+    Favorite,
+    FloatWindow,
 }
 
 impl KeybindField {
@@ -239,6 +260,20 @@ impl KeybindField {
         Self::UndoCompletion,
         Self::ClearQuery,
         Self::Help,
+        Self::FileCopy,
+        Self::FileCut,
+        Self::FilePaste,
+        Self::FileCopyPath,
+        Self::FilePastePath,
+        Self::FileSelect,
+        Self::FileSelectAll,
+        Self::FileClearSelection,
+        Self::FileMarkDelete,
+        Self::FileDelete,
+        Self::FileNew,
+        Self::Rename,
+        Self::Favorite,
+        Self::FloatWindow,
     ];
 
     pub fn label(self) -> &'static str {
@@ -256,6 +291,20 @@ impl KeybindField {
             Self::UndoCompletion => "Undo Completion",
             Self::ClearQuery => "Clear Query",
             Self::Help => "Help Overlay",
+            Self::FileCopy => "Copy File",
+            Self::FileCut => "Move / Cut File",
+            Self::FilePaste => "Paste Files",
+            Self::FileCopyPath => "Copy Current Folder Path",
+            Self::FilePastePath => "Paste Path",
+            Self::FileSelect => "Toggle File Selection",
+            Self::FileSelectAll => "Select All Files",
+            Self::FileClearSelection => "Unselect Files",
+            Self::FileMarkDelete => "Mark for Delete",
+            Self::FileDelete => "Delete Files",
+            Self::FileNew => "New Folder / File",
+            Self::Rename => "Rename",
+            Self::Favorite => "Favorite",
+            Self::FloatWindow => "Float Window",
         }
     }
 
@@ -274,6 +323,20 @@ impl KeybindField {
             Self::UndoCompletion => &kb.undo_completion,
             Self::ClearQuery => &kb.clear_query,
             Self::Help => &kb.help,
+            Self::FileCopy => &kb.file_copy,
+            Self::FileCut => &kb.file_cut,
+            Self::FilePaste => &kb.file_paste,
+            Self::FileCopyPath => &kb.file_copy_path,
+            Self::FilePastePath => &kb.file_paste_path,
+            Self::FileSelect => &kb.file_select,
+            Self::FileSelectAll => &kb.file_select_all,
+            Self::FileClearSelection => &kb.file_clear_selection,
+            Self::FileMarkDelete => &kb.file_mark_delete,
+            Self::FileDelete => &kb.file_delete,
+            Self::FileNew => &kb.file_new,
+            Self::Rename => &kb.rename,
+            Self::Favorite => &kb.favorite,
+            Self::FloatWindow => &kb.float_window,
         }
     }
 
@@ -292,6 +355,20 @@ impl KeybindField {
             Self::UndoCompletion => &mut kb.undo_completion,
             Self::ClearQuery => &mut kb.clear_query,
             Self::Help => &mut kb.help,
+            Self::FileCopy => &mut kb.file_copy,
+            Self::FileCut => &mut kb.file_cut,
+            Self::FilePaste => &mut kb.file_paste,
+            Self::FileCopyPath => &mut kb.file_copy_path,
+            Self::FilePastePath => &mut kb.file_paste_path,
+            Self::FileSelect => &mut kb.file_select,
+            Self::FileSelectAll => &mut kb.file_select_all,
+            Self::FileClearSelection => &mut kb.file_clear_selection,
+            Self::FileMarkDelete => &mut kb.file_mark_delete,
+            Self::FileDelete => &mut kb.file_delete,
+            Self::FileNew => &mut kb.file_new,
+            Self::Rename => &mut kb.rename,
+            Self::Favorite => &mut kb.favorite,
+            Self::FloatWindow => &mut kb.float_window,
         }
     }
 
@@ -304,43 +381,94 @@ impl KeybindField {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliderField {
     Translucency,
-    Blur,
+    FilesRecent,
+    AppsRecent,
 }
 
 impl SliderField {
     pub fn label(self) -> &'static str {
         match self {
             Self::Translucency => "Translucency",
-            Self::Blur => "Blur",
+            Self::FilesRecent => "Last Opened",
+            Self::AppsRecent => "Last Opened",
         }
+    }
+
+    pub fn min(self) -> u8 {
+        0
+    }
+
+    pub fn max(self) -> u8 {
+        match self {
+            Self::Translucency => 100,
+            Self::FilesRecent | Self::AppsRecent => MAX_LAST_OPENED,
+        }
+    }
+
+    pub fn step_small(self) -> i16 {
+        1
+    }
+
+    pub fn step_large(self) -> i16 {
+        match self {
+            Self::Translucency => 10,
+            Self::FilesRecent | Self::AppsRecent => 2,
+        }
+    }
+
+    pub fn step_scroll(self, shift: bool) -> i16 {
+        match self {
+            Self::Translucency => if shift { 10 } else { 5 },
+            Self::FilesRecent | Self::AppsRecent => 1,
+        }
+    }
+
+    pub fn tick_count(self) -> u8 {
+        match self {
+            Self::Translucency => 4,
+            Self::FilesRecent | Self::AppsRecent => MAX_LAST_OPENED,
+        }
+    }
+
+    pub fn format_value(self, value: u8) -> String {
+        match self {
+            Self::Translucency => format!("{value}%"),
+            Self::FilesRecent | Self::AppsRecent => value.to_string(),
+        }
+    }
+
+    pub fn is_appearance(self) -> bool {
+        matches!(self, Self::Translucency)
     }
 
     pub fn min_label(self) -> &'static str {
         match self {
             Self::Translucency => "0% · Opaque",
-            Self::Blur => "0% · Off",
+            Self::FilesRecent | Self::AppsRecent => "0 · Off",
         }
     }
 
     pub fn max_label(self) -> &'static str {
         match self {
             Self::Translucency => "100% · Clear",
-            Self::Blur => "100% · Max",
+            Self::FilesRecent | Self::AppsRecent => "8 · Max",
         }
     }
 
-    pub fn get(self, a: &AppearanceConfig) -> u8 {
+    pub fn get(self, cfg: &AppConfig) -> u8 {
         match self {
-            Self::Translucency => a.translucency.min(100),
-            Self::Blur => a.blur.min(100),
+            Self::Translucency => cfg.appearance.translucency.min(100),
+            Self::FilesRecent => cfg.files.last_opened.min(MAX_LAST_OPENED),
+            Self::AppsRecent => cfg.apps.last_opened.min(MAX_LAST_OPENED),
         }
     }
 
-    pub fn set(self, a: &mut AppearanceConfig, value: u8) {
-        let clamped = value.min(100);
+    pub fn set(self, cfg: &mut AppConfig, value: u8) {
+        let clamped = value.clamp(self.min(), self.max());
         match self {
-            Self::Translucency => a.translucency = clamped,
-            Self::Blur => a.blur = clamped,
+            Self::Translucency => cfg.appearance.translucency = clamped,
+            Self::FilesRecent => cfg.files.last_opened = clamped,
+            Self::AppsRecent => cfg.apps.last_opened = clamped,
         }
     }
 }
@@ -350,6 +478,7 @@ pub enum AppearanceToggle {
     OverflowLayout,
     Animations,
     Animation3d,
+    Blur,
     HighContrast,
 }
 
@@ -365,6 +494,9 @@ pub enum SettingsView {
     Keybind(KeybindField),
     MainMenu,
     MainMenuEntry(usize),
+    FilesSettings,
+    FilesSort,
+    AppsSettings,
     MainMenuAdd,
     MainMenuImport(PathBuf),
     ConfirmResetColors,
@@ -377,7 +509,7 @@ pub enum SettingsView {
 impl SettingsView {
     pub fn layout(&self) -> config::MenuLayout {
         match self {
-            Self::ColorTheme => config::MenuLayout::List,
+            Self::ColorTheme | Self::FilesSort => config::MenuLayout::List,
             _ => config::MenuLayout::Ring,
         }
     }
@@ -398,6 +530,9 @@ impl SettingsView {
                 .get(*index)
                 .map(entry_display_label)
                 .unwrap_or_else(|| "Main Menu Entry".into()),
+            Self::FilesSettings => "Files Settings".into(),
+            Self::FilesSort => "Sort Files".into(),
+            Self::AppsSettings => "Applications Settings".into(),
             Self::MainMenuAdd => "Add to Main Menu".into(),
             Self::MainMenuImport(dir) => import_dir_title("Add Menu", dir),
             Self::ConfirmResetColors => "Reset All Colors?".into(),
@@ -434,6 +569,10 @@ pub enum SettingsAction {
     RemoveMainMenuEntry(usize),
     AddMainMenuEntry(String),
     ImportMenuFile(PathBuf),
+    SetFileSort(FileSort),
+    ResetFilesSettings,
+    ToggleAppRenameMode,
+    ResetAppsSettings,
     ResetMainMenu,
     ResetMemory,
     ResetAll,
@@ -473,6 +612,7 @@ fn builtin_icon(mode: Mode) -> Icon {
         Mode::Windows => Icon::Windows,
         Mode::Wifi => Icon::Wifi,
         Mode::Bluetooth => Icon::Bluetooth,
+        Mode::Notifications => Icon::Notifications,
         Mode::Clipboard => Icon::Clipboard,
         Mode::Settings => Icon::Settings,
         Mode::Home | Mode::Custom => Icon::CustomMenu,
@@ -503,6 +643,9 @@ pub fn build_items(
         SettingsView::Keybind(field) => build_keybind_detail_items(&config.keybinds, *field),
         SettingsView::MainMenu => build_main_menu_items(config),
         SettingsView::MainMenuEntry(index) => build_main_menu_entry_items(config, *index),
+        SettingsView::FilesSettings => build_files_settings_items(&config.files),
+        SettingsView::FilesSort => build_files_sort_items(&config.files),
+        SettingsView::AppsSettings => build_apps_settings_items(&config.apps),
         SettingsView::MainMenuAdd => build_main_menu_add_items(config, store),
         SettingsView::MainMenuImport(dir) => build_main_menu_import_items(dir),
         SettingsView::ConfirmResetColors => build_confirm_action_items(
@@ -530,7 +673,7 @@ pub fn build_items(
 
 pub fn idle_status(config: &AppConfig, view: &SettingsView) -> String {
     match view {
-        SettingsView::Root => "Changes save to recircles.json and apply immediately".into(),
+        SettingsView::Root => "Changes save to reko.json and apply immediately".into(),
         SettingsView::Appearance => "Click any option to configure".into(),
         SettingsView::Colors => "Choose a theme or color category".into(),
         SettingsView::ColorTheme => "Click a theme to apply · Esc to go back".into(),
@@ -550,6 +693,9 @@ pub fn idle_status(config: &AppConfig, view: &SettingsView) -> String {
             .get(*index)
             .map(|e| format!("Position #{} · {}", index + 1, e.name))
             .unwrap_or_else(|| "Entry not found".into()),
+        SettingsView::FilesSettings => "Configure file sorting and last opened items".into(),
+        SettingsView::FilesSort => "Click a sort order to apply · Esc to go back".into(),
+        SettingsView::AppsSettings => "Configure last opened applications".into(),
         SettingsView::MainMenuAdd => "Pin a menu or choose Add Menu to import .json / .zip".into(),
         SettingsView::MainMenuImport(dir) => {
             format!("{} · Select a .json or .zip menu", dir.display())
@@ -560,7 +706,7 @@ pub fn idle_status(config: &AppConfig, view: &SettingsView) -> String {
         SettingsView::ConfirmResetMemory => {
             "This will clear saved most used folders and apps history".into()
         }
-        SettingsView::ConfirmResetAll => "This will overwrite recircles.json with defaults".into(),
+        SettingsView::ConfirmResetAll => "This will overwrite reko.json with defaults".into(),
     }
 }
 
@@ -613,7 +759,7 @@ fn build_root_items() -> Vec<SettingsItem> {
         },
         SettingsItem {
             label: "Reset All".into(),
-            detail: "Restore all settings in recircles.json to defaults".into(),
+            detail: "Restore all settings in reko.json to defaults".into(),
             icon: Icon::Reset,
             theme_icon: String::new(),
             active: false,
@@ -694,19 +840,13 @@ fn build_appearance_items(a: &AppearanceConfig) -> Vec<SettingsItem> {
             action: SettingsAction::AdjustSlider(SliderField::Translucency),
             secondary_action: None,
         },
-        SettingsItem {
-            label: "Blur".into(),
-            detail: if a.blur == 0 {
-                "0% · No background blur · Click to adjust".into()
-            } else {
-                format!("{}% · Frosted glass backdrop · Click to adjust", a.blur)
-            },
-            icon: Icon::Blur,
-            theme_icon: String::new(),
-            active: a.blur > 0,
-            action: SettingsAction::AdjustSlider(SliderField::Blur),
-            secondary_action: None,
-        },
+        toggle_item(
+            "Blur",
+            a.blur,
+            "Frosted glass backdrop",
+            "No background blur",
+            SettingsAction::ToggleAppearance(AppearanceToggle::Blur),
+        ),
         SettingsItem {
             label: "UI Scale".into(),
             detail: format!("{:.0}% · Left-click +10% · Right-click -10%", a.scale * 100.0),
@@ -949,17 +1089,19 @@ fn build_keybind_detail_items(kb: &KeybindsConfig, field: KeybindField) -> Vec<S
 fn build_main_menu_items(config: &AppConfig) -> Vec<SettingsItem> {
     let mut items = Vec::with_capacity(config.main_menu.len() + 2);
     for (index, entry) in config.main_menu.iter().enumerate() {
-        let icon = config::parse_builtin(&entry.name)
-            .map(builtin_icon)
-            .unwrap_or(Icon::CustomMenu);
+        let builtin = config::parse_builtin(&entry.name);
+        let icon = builtin.map(builtin_icon).unwrap_or(Icon::CustomMenu);
         let mut detail_parts = vec![format!("#{} · {}", index + 1, entry.name)];
+        if builtin == Some(Mode::Notifications) {
+            detail_parts.push("Built-in · Shown when JANODI is running".into());
+        }
         if let Some(label) = entry.label.as_deref().filter(|l| !l.trim().is_empty()) {
             detail_parts.push(format!("Label: {label}"));
         }
         if let Some(ic) = entry.icon.as_deref().filter(|i| !i.trim().is_empty()) {
             detail_parts.push(format!("Icon: {ic}"));
         }
-        let is_settings = config::parse_builtin(&entry.name) == Some(Mode::Settings);
+        let is_settings = builtin == Some(Mode::Settings);
         items.push(SettingsItem {
             label: entry_display_label(entry),
             detail: if is_settings {
@@ -1050,6 +1192,39 @@ fn build_main_menu_entry_items(config: &AppConfig, index: usize) -> Vec<Settings
         action: SettingsAction::EditMainMenuIcon(index),
         secondary_action: Some(SettingsAction::BrowseMainMenuIcon(index)),
     });
+    match config::parse_builtin(&entry.name) {
+        Some(Mode::Files) => {
+            items.push(SettingsItem {
+                label: "Settings".into(),
+                detail: format!(
+                    "Sort: {} · Last opened: {}",
+                    config.files.sort.label(),
+                    config.files.last_opened
+                ),
+                icon: Icon::Settings,
+                theme_icon: String::new(),
+                active: false,
+                action: SettingsAction::OpenView(SettingsView::FilesSettings),
+                secondary_action: None,
+            });
+        }
+        Some(Mode::Apps) => {
+            items.push(SettingsItem {
+                label: "Settings".into(),
+                detail: format!(
+                    "Last opened: {} · Rename: {}",
+                    config.apps.last_opened,
+                    config.apps.rename_mode.label()
+                ),
+                icon: Icon::Settings,
+                theme_icon: String::new(),
+                active: false,
+                action: SettingsAction::OpenView(SettingsView::AppsSettings),
+                secondary_action: None,
+            });
+        }
+        _ => {}
+    }
     items.push(SettingsItem {
         label: "Remove".into(),
         detail: format!("Remove {} from the main ring", entry.name),
@@ -1060,6 +1235,111 @@ fn build_main_menu_entry_items(config: &AppConfig, index: usize) -> Vec<Settings
         secondary_action: None,
     });
     items
+}
+
+fn build_files_settings_items(files: &FilesConfig) -> Vec<SettingsItem> {
+    let last_opened = files.last_opened.min(MAX_LAST_OPENED);
+    vec![
+        SettingsItem {
+            label: "Sort Files".into(),
+            detail: format!("Current: {} · Click to choose sort order", files.sort.label()),
+            icon: Icon::File,
+            theme_icon: String::new(),
+            active: false,
+            action: SettingsAction::OpenView(SettingsView::FilesSort),
+            secondary_action: None,
+        },
+        SettingsItem {
+            label: "Last Opened".into(),
+            detail: if last_opened == 0 {
+                "0 · Off · Click to adjust".into()
+            } else {
+                format!("{last_opened} at top · Click to adjust (0–8)")
+            },
+            icon: Icon::Folder,
+            theme_icon: String::new(),
+            active: last_opened > 0,
+            action: SettingsAction::AdjustSlider(SliderField::FilesRecent),
+            secondary_action: None,
+        },
+        SettingsItem {
+            label: "Reset".into(),
+            detail: "Restore default Files settings".into(),
+            icon: Icon::Reset,
+            theme_icon: String::new(),
+            active: false,
+            action: SettingsAction::ResetFilesSettings,
+            secondary_action: None,
+        },
+    ]
+}
+
+fn build_files_sort_items(files: &FilesConfig) -> Vec<SettingsItem> {
+    FileSort::ALL
+        .iter()
+        .map(|&sort| {
+            let is_active = files.sort == sort;
+            SettingsItem {
+                label: sort.label().into(),
+                detail: if is_active {
+                    format!("Active · {}", sort.description())
+                } else {
+                    format!("{} · Click to apply", sort.description())
+                },
+                icon: Icon::File,
+                theme_icon: String::new(),
+                active: is_active,
+                action: SettingsAction::SetFileSort(sort),
+                secondary_action: None,
+            }
+        })
+        .collect()
+}
+
+fn build_apps_settings_items(apps: &AppsConfig) -> Vec<SettingsItem> {
+    let last_opened = apps.last_opened.min(MAX_LAST_OPENED);
+    let system_override = apps.rename_mode == AppRenameMode::DesktopOverride;
+    vec![
+        SettingsItem {
+            label: "Last Opened".into(),
+            detail: if last_opened == 0 {
+                "0 · Off · Click to adjust".into()
+            } else {
+                format!("{last_opened} at top · Click to adjust (0–8)")
+            },
+            icon: Icon::App,
+            theme_icon: String::new(),
+            active: last_opened > 0,
+            action: SettingsAction::AdjustSlider(SliderField::AppsRecent),
+            secondary_action: None,
+        },
+        SettingsItem {
+            label: "Rename Mode".into(),
+            detail: format!(
+                "{} · {} · Click to switch",
+                apps.rename_mode.label(),
+                apps.rename_mode.description()
+            ),
+            icon: if system_override {
+                Icon::ToggleOn
+            } else {
+                Icon::ToggleOff
+            },
+            theme_icon: String::new(),
+            active: system_override,
+            action: SettingsAction::ToggleAppRenameMode,
+            secondary_action: None,
+        },
+        SettingsItem {
+            label: "Reset".into(),
+            detail: "Restore default Applications settings & aliases".into(),
+            icon: Icon::Reset,
+            theme_icon: String::new(),
+            active: false,
+            action: SettingsAction::ResetAppsSettings,
+            secondary_action: None,
+        },
+    ]
 }
 
 fn default_import_dir() -> PathBuf {
@@ -1099,6 +1379,7 @@ fn build_main_menu_add_items(config: &AppConfig, store: &ConfigStore) -> Vec<Set
         ("windows", Mode::Windows),
         ("wifi", Mode::Wifi),
         ("bluetooth", Mode::Bluetooth),
+        ("notifications", Mode::Notifications),
         ("clipboard", Mode::Clipboard),
         ("settings", Mode::Settings),
     ];
@@ -1300,7 +1581,7 @@ fn build_confirm_reset_items() -> Vec<SettingsItem> {
     vec![
         SettingsItem {
             label: "Reset Everything".into(),
-            detail: "Overwrite recircles.json with default settings".into(),
+            detail: "Overwrite reko.json with default settings".into(),
             icon: Icon::Forget,
             theme_icon: String::new(),
             active: false,
@@ -1412,6 +1693,15 @@ mod tests {
 
         let appearance = build_items(&cfg, &store, &SettingsView::Appearance);
         assert_eq!(appearance.len(), 8);
+        let blur = appearance
+            .iter()
+            .find(|i| i.label == "Blur")
+            .expect("Blur toggle present");
+        assert_eq!(
+            blur.action,
+            SettingsAction::ToggleAppearance(AppearanceToggle::Blur)
+        );
+        assert!(blur.active);
         let ui_scale = appearance
             .iter()
             .find(|i| i.label == "UI Scale")
@@ -1440,7 +1730,7 @@ mod tests {
         );
         assert!(theme_items[0].active);
 
-        // 7 ring + 3 capsule + 4 text + 8 accents = 22 color fields (+1 reset per group)
+        // 7 ring + 3 capsule + 4 text + 9 accents = 23 color fields (+1 reset per group)
         assert_eq!(
             build_items(&cfg, &store, &SettingsView::ColorGroup(ColorGroup::Ring)).len(),
             8
@@ -1455,28 +1745,81 @@ mod tests {
         );
         assert_eq!(
             build_items(&cfg, &store, &SettingsView::ColorGroup(ColorGroup::Accents)).len(),
-            9
+            10
         );
 
-        // 1 number_shortcuts + 13 keybind fields + 1 reset = 15
         let keybinds = build_items(&cfg, &store, &SettingsView::Keybinds);
-        assert_eq!(keybinds.len(), 15);
+        assert_eq!(keybinds.len(), KeybindField::ALL.len() + 2);
+        assert!(keybinds.iter().any(|item| {
+            item.label == "Toggle File Selection"
+                && item.detail.starts_with("Ctrl+s")
+                && item.action
+                    == SettingsAction::OpenView(SettingsView::Keybind(KeybindField::FileSelect))
+        }));
+        for (field, binding) in [
+            (KeybindField::FileCopyPath, "Ctrl+Alt+c"),
+            (KeybindField::FilePastePath, "Ctrl+Alt+v"),
+        ] {
+            assert!(keybinds.iter().any(|item| {
+                item.detail.starts_with(binding)
+                    && item.action == SettingsAction::OpenView(SettingsView::Keybind(field))
+            }));
+        }
 
         // Activate has 2 defaults (Return, KP_Enter) + Press Key + Type Key + Reset = 5
         let activate = build_items(&cfg, &store, &SettingsView::Keybind(KeybindField::Activate));
         assert_eq!(activate.len(), 5);
 
-        // Main menu has 7 default entries + Add Entry + Reset = 9
+        // Main menu has 8 default entries + Add Entry + Reset = 10
         let main_menu = build_items(&cfg, &store, &SettingsView::MainMenu);
-        assert_eq!(main_menu.len(), 9);
+        assert_eq!(main_menu.len(), 10);
 
-        // First entry has Move Later, Set Label, Set Icon, Remove (no Move Earlier)
+        // First entry (files) has Move Later, Set Label, Set Icon, Settings, Remove (no Move Earlier)
         let first_entry = build_items(&cfg, &store, &SettingsView::MainMenuEntry(0));
-        assert_eq!(first_entry.len(), 4);
+        assert_eq!(first_entry.len(), 5);
+        assert!(first_entry.iter().any(|i| {
+            i.label == "Settings"
+                && i.action == SettingsAction::OpenView(SettingsView::FilesSettings)
+        }));
 
-        // Middle entry has Move Earlier, Move Later, Set Label, Set Icon, Remove
-        let mid_entry = build_items(&cfg, &store, &SettingsView::MainMenuEntry(1));
-        assert_eq!(mid_entry.len(), 5);
+        // Second entry (apps) has Move Earlier, Move Later, Set Label, Set Icon, Settings, Remove
+        let second_entry = build_items(&cfg, &store, &SettingsView::MainMenuEntry(1));
+        assert_eq!(second_entry.len(), 6);
+        assert!(second_entry.iter().any(|i| {
+            i.label == "Settings"
+                && i.action == SettingsAction::OpenView(SettingsView::AppsSettings)
+        }));
+
+        // Third entry (windows) has Move Earlier, Move Later, Set Label, Set Icon, Remove
+        let third_entry = build_items(&cfg, &store, &SettingsView::MainMenuEntry(2));
+        assert_eq!(third_entry.len(), 5);
+
+        // Files Settings has Sort Files, Last Opened, Reset
+        let files_settings = build_items(&cfg, &store, &SettingsView::FilesSettings);
+        assert_eq!(files_settings.len(), 3);
+        assert_eq!(
+            files_settings[0].action,
+            SettingsAction::OpenView(SettingsView::FilesSort)
+        );
+        assert_eq!(
+            files_settings[1].action,
+            SettingsAction::AdjustSlider(SliderField::FilesRecent)
+        );
+
+        // Files Sort is a List dropdown with 6 sort options
+        assert_eq!(SettingsView::FilesSort.layout(), config::MenuLayout::List);
+        let sort_items = build_items(&cfg, &store, &SettingsView::FilesSort);
+        assert_eq!(sort_items.len(), 6);
+        assert_eq!(sort_items.iter().filter(|i| i.active).count(), 1);
+
+        // Apps Settings has Last Opened, Rename Mode, Reset
+        let apps_settings = build_items(&cfg, &store, &SettingsView::AppsSettings);
+        assert_eq!(apps_settings.len(), 3);
+        assert_eq!(
+            apps_settings[0].action,
+            SettingsAction::AdjustSlider(SliderField::AppsRecent)
+        );
+        assert_eq!(apps_settings[1].action, SettingsAction::ToggleAppRenameMode);
 
         // Confirm reset has 2 items
         let confirm = build_items(&cfg, &store, &SettingsView::ConfirmResetAll);
@@ -1528,9 +1871,25 @@ mod tests {
         .unwrap();
         assert_eq!(spec2, "Ctrl+u");
 
+        let spec3 = format_key_parts(
+            gdk::keys::constants::Delete,
+            gdk::ModifierType::CONTROL_MASK,
+        )
+        .unwrap();
+        assert_eq!(spec3, "Ctrl+Delete");
+
+        let spec4 = format_key_parts(
+            gdk::keys::constants::Delete,
+            gdk::ModifierType::empty(),
+        )
+        .unwrap();
+        assert_eq!(spec4, "Delete");
+
         let mut kb = KeybindsConfig::default();
         kb.previous.0.push(spec);
         kb.clear_query.0.push(spec2);
+        kb.file_mark_delete.0.push(spec3);
+        kb.file_delete.0.push(spec4);
         assert!(kb.compile().is_ok());
     }
 

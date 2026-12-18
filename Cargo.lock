@@ -654,16 +654,28 @@ dependencies = [
 
 [[package]]
 name = "recircles"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "gtk",
  "gtk-layer-shell",
  "pangocairo",
+ "reko-lib",
+ "serde",
+ "serde_json",
+ "wayland-client",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
+name = "reko-lib"
+version = "1.1.0"
+source = "git+https://github.com/RekoSK/ReLib?rev=013d27c603480bdeb32777799187f6114cf909fa#013d27c603480bdeb32777799187f6114cf909fa"
+dependencies = [
+ "gtk",
  "serde",
  "serde_json",
  "wayland-client",
  "wayland-protocols",
- "wayland-protocols-wlr",
 ]
 
 [[package]]

@@ -1,16 +1,23 @@
 mod apps;
 mod bluetooth;
-mod blur;
+mod circle;
 mod clipboard;
 mod config;
+mod drives;
+mod file_op_host;
+mod file_op_notifier;
+mod file_op_protocol;
+mod file_op_worker;
+mod file_ops;
 mod files;
 mod history;
+mod island_morph;
 mod menu;
 mod motion;
+mod notifications;
 mod pointer;
 mod ring;
 mod settings;
-mod themes;
 mod ui;
 mod wifi;
 mod windows;
@@ -25,6 +32,7 @@ ReCircles — a Wayland radial launcher
 
 Usage:
   recircles
+  recircles --pick-files   Choose files and write NUL-separated paths to stdout
   recircles --run <name>
   recircles add <name> <config.json> [--main-menu <icon>]
   recircles remove <name> [--main-menu]
@@ -34,22 +42,23 @@ Usage:
 Choose a sector, then type to search. Esc goes back or closes the launcher.
 
 Options:
-  --run <name>        Open a built-in (files, apps, windows, wifi, bluetooth, clipboard, settings) or custom menu directly
+  --run <name>        Open a built-in (files, apps, windows, wifi, bluetooth, notifications, clipboard, settings) or custom menu directly
   --main-menu [icon]  With add: also add the menu to the main ring using <icon>
                       With remove: remove only from the main ring, keeping the known menu
-  --force, -f         With config: overwrite an existing recircles.json
+  --force, -f         With config: overwrite an existing reko.json
   -h, --help          Show this help message
   -V, --version       Show version information
 
 Commands:
-  add                 Add a menu JSON to ~/.config/recircles (known menus)
+  add                 Add a menu JSON to ~/.config/reko (known menus)
   remove              Remove a menu from known menus and the main ring
-  config              Generate the default ~/.config/recircles/recircles.json
+  config              Generate the default ~/.config/reko/reko.json
   reset               Clear saved file and application usage history";
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
     Run(Option<String>),
+    PickFiles,
     Add {
         name: String,
         config_path: Option<PathBuf>,
@@ -85,6 +94,10 @@ where
         "--version" | "-V" => {
             ensure_no_extra(args)?;
             Ok(CliAction::Version)
+        }
+        "--pick-files" => {
+            ensure_no_extra(args)?;
+            Ok(CliAction::PickFiles)
         }
         "reset" => {
             ensure_no_extra(args)?;
@@ -231,7 +244,42 @@ fn parse_remove_args<I: Iterator<Item = OsString>>(args: I) -> Result<CliAction,
     })
 }
 
+fn parse_worker_invocation<I>(args: I) -> Option<Result<PathBuf, String>>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut iter = args.into_iter();
+    let first = iter.next()?;
+    if first != file_op_protocol::WORKER_ARG {
+        return None;
+    }
+    let Some(dir) = iter.next() else {
+        return Some(Err(format!(
+            "{} requires an operation directory.",
+            file_op_protocol::WORKER_ARG
+        )));
+    };
+    if let Some(extra) = iter.next() {
+        return Some(Err(format!(
+            "Unexpected argument {:?} for {}.",
+            extra.to_string_lossy(),
+            file_op_protocol::WORKER_ARG
+        )));
+    }
+    Some(Ok(PathBuf::from(dir)))
+}
+
 fn main() -> ExitCode {
+    if let Some(worker) = parse_worker_invocation(std::env::args_os().skip(1)) {
+        return match worker {
+            Ok(op_dir) => file_op_worker::run_worker_cli(&op_dir),
+            Err(err) => {
+                eprintln!("ReCircles: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let action = match parse_args(std::env::args_os().skip(1)) {
         Ok(action) => action,
         Err(err) => {
@@ -304,14 +352,20 @@ fn main() -> ExitCode {
                 }
             }
         }
-        CliAction::Run(target_name) => {
+        CliAction::Run(_) | CliAction::PickFiles => {
+            let pick_files = action == CliAction::PickFiles;
+            let target_name = match action {
+                CliAction::Run(name) => name,
+                _ => Some("files".to_owned()),
+            };
+            let morph = island_morph::IslandMorphConfig::from_env();
             let result = ConfigStore::open().and_then(|store| {
                 let config = store.load_config()?;
                 let start = match target_name {
                     Some(name) => Some(store.resolve_start_target(&name)?),
                     None => None,
                 };
-                ui::run(store, config, start)
+                ui::run(store, config, start, morph, pick_files)
             });
             if let Err(err) = result {
                 eprintln!("ReCircles: {err}");
@@ -421,5 +475,23 @@ mod tests {
             Ok(CliAction::GenerateConfig { force: true })
         );
         assert!(parse(&["config", "--unknown"]).is_err());
+    }
+
+    #[test]
+    fn parses_hidden_worker_invocation() {
+        let parse_worker = |args: &[&str]| {
+            parse_worker_invocation(args.iter().map(OsString::from))
+        };
+        assert_eq!(
+            parse_worker(&["--file-op-worker", "/run/user/1000/recircles/ops/op-1"]),
+            Some(Ok(PathBuf::from("/run/user/1000/recircles/ops/op-1")))
+        );
+        assert!(matches!(parse_worker(&["--file-op-worker"]), Some(Err(_))));
+        assert!(matches!(
+            parse_worker(&["--file-op-worker", "/tmp/a", "extra"]),
+            Some(Err(_))
+        ));
+        assert_eq!(parse_worker(&[]), None);
+        assert_eq!(parse_worker(&["--run", "files"]), None);
     }
 }
