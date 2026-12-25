@@ -119,6 +119,7 @@ pub fn normalize_favorite_path(path: &Path) -> Option<String> {
 #[serde(default)]
 pub struct FilesConfig {
     pub sort: FileSort,
+    pub folders_first: bool,
     #[serde(alias = "recent", alias = "recent_limit")]
     pub last_opened: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -129,6 +130,7 @@ impl Default for FilesConfig {
     fn default() -> Self {
         Self {
             sort: FileSort::default(),
+            folders_first: true,
             last_opened: DEFAULT_LAST_OPENED,
             favorites: Vec::new(),
         }
@@ -2825,16 +2827,18 @@ mod tests {
         .unwrap();
         let loaded = store.load_config().unwrap();
         assert_eq!(loaded.files.sort, FileSort::AlphabetAsc);
+        assert!(loaded.files.folders_first);
         assert_eq!(loaded.files.last_opened, MAX_LAST_OPENED);
         assert_eq!(loaded.apps.last_opened, MAX_LAST_OPENED);
 
         fs::write(
             store.config_path(),
-            r#"{"files":{"sort":"modified_last","last_opened":0},"apps":{"last_opened":3}}"#,
+            r#"{"files":{"sort":"modified_last","folders_first":false,"last_opened":0},"apps":{"last_opened":3}}"#,
         )
         .unwrap();
         let loaded2 = store.load_config().unwrap();
         assert_eq!(loaded2.files.sort, FileSort::ModifiedOldest);
+        assert!(!loaded2.files.folders_first);
         assert_eq!(loaded2.files.last_opened, 0);
         assert_eq!(loaded2.apps.last_opened, 3);
 

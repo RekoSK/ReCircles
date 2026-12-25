@@ -11294,6 +11294,17 @@ impl Picker {
                     move |p| p.restore_settings_list(saved_first, saved_selected),
                 );
             }
+            SettingsAction::ToggleFoldersFirst => {
+                let next_val = !self.config.borrow().files.folders_first;
+                self.mutate_settings_config(
+                    |cfg| cfg.files.folders_first = next_val,
+                    if next_val {
+                        "Folders first: On".into()
+                    } else {
+                        "Folders first: Off".into()
+                    },
+                );
+            }
             SettingsAction::ResetFilesSettings => {
                 self.mutate_settings_config(
                     |cfg| cfg.files = config::FilesConfig::default(),

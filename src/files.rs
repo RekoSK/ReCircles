@@ -343,7 +343,11 @@ pub fn entries(query: &str, history: &History, config: &FilesConfig) -> io::Resu
     }
 
     rest.sort_unstable_by(|a, b| {
-        let dir_ord = (!a.is_dir).cmp(&(!b.is_dir));
+        let dir_ord = if config.folders_first {
+            (!a.is_dir).cmp(&(!b.is_dir))
+        } else {
+            std::cmp::Ordering::Equal
+        };
         match config.sort {
             FileSort::AlphabetAsc => dir_ord
                 .then_with(|| a.label.cmp(&b.label))
@@ -560,12 +564,13 @@ mod tests {
         history.record_path(&root.join("charlie.txt")).unwrap();
 
         let dir_query = format!("{}/", root.display());
-        let labels = |sort: FileSort, last_opened: u8| -> Vec<String> {
+        let labels = |sort: FileSort, folders_first: bool, last_opened: u8| -> Vec<String> {
             entries(
                 &dir_query,
                 &history,
                 &FilesConfig {
                     sort,
+                    folders_first,
                     last_opened,
                     ..Default::default()
                 },
@@ -577,34 +582,64 @@ mod tests {
         };
 
         assert_eq!(
-            labels(FileSort::AlphabetAsc, 0),
+            labels(FileSort::AlphabetAsc, true, 0),
             vec!["alpha_dir", "zeta_dir", "alpha.rs", "bravo.json", "charlie.txt", "notes"]
         );
         assert_eq!(
-            labels(FileSort::AlphabetDesc, 0),
+            labels(FileSort::AlphabetDesc, true, 0),
             vec!["zeta_dir", "alpha_dir", "notes", "charlie.txt", "bravo.json", "alpha.rs"]
         );
         assert_eq!(
-            labels(FileSort::Type, 0),
+            labels(FileSort::Type, true, 0),
             vec!["alpha_dir", "zeta_dir", "bravo.json", "alpha.rs", "charlie.txt", "notes"]
         );
         assert_eq!(
-            labels(FileSort::Size, 0),
+            labels(FileSort::Size, true, 0),
             vec!["alpha_dir", "zeta_dir", "alpha.rs", "bravo.json", "notes", "charlie.txt"]
         );
         assert_eq!(
-            labels(FileSort::ModifiedNewest, 0),
+            labels(FileSort::ModifiedNewest, true, 0),
             vec!["zeta_dir", "alpha_dir", "bravo.json", "notes", "charlie.txt", "alpha.rs"]
         );
         assert_eq!(
-            labels(FileSort::ModifiedOldest, 0),
+            labels(FileSort::ModifiedOldest, true, 0),
             vec!["alpha_dir", "zeta_dir", "alpha.rs", "charlie.txt", "notes", "bravo.json"]
+        );
+
+        // When folders_first is disabled, folders and files are mixed according to the sort mode.
+        assert_eq!(
+            labels(FileSort::AlphabetAsc, false, 0),
+            vec!["alpha.rs", "alpha_dir", "bravo.json", "charlie.txt", "notes", "zeta_dir"]
+        );
+        assert_eq!(
+            labels(FileSort::AlphabetDesc, false, 0),
+            vec!["zeta_dir", "notes", "charlie.txt", "bravo.json", "alpha_dir", "alpha.rs"]
+        );
+        assert_eq!(
+            labels(FileSort::Type, false, 0),
+            vec!["bravo.json", "alpha.rs", "charlie.txt", "alpha_dir", "notes", "zeta_dir"]
+        );
+        assert_eq!(
+            labels(FileSort::Size, false, 0),
+            vec!["alpha.rs", "bravo.json", "notes", "charlie.txt", "alpha_dir", "zeta_dir"]
+        );
+        assert_eq!(
+            labels(FileSort::ModifiedNewest, false, 0),
+            vec!["bravo.json", "zeta_dir", "notes", "charlie.txt", "alpha.rs", "alpha_dir"]
+        );
+        assert_eq!(
+            labels(FileSort::ModifiedOldest, false, 0),
+            vec!["alpha.rs", "alpha_dir", "charlie.txt", "notes", "bravo.json", "zeta_dir"]
         );
 
         // Pin only the 2 most recently opened items at the top; the 3rd opened (zeta_dir) stays sorted.
         assert_eq!(
-            labels(FileSort::AlphabetAsc, 2),
+            labels(FileSort::AlphabetAsc, true, 2),
             vec!["charlie.txt", "alpha.rs", "alpha_dir", "zeta_dir", "bravo.json", "notes"]
+        );
+        assert_eq!(
+            labels(FileSort::AlphabetAsc, false, 2),
+            vec!["charlie.txt", "alpha.rs", "alpha_dir", "bravo.json", "notes", "zeta_dir"]
         );
 
         // Root "Recent folders" screen always shows recent folders (including parent folders of

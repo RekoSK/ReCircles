@@ -147,6 +147,7 @@ pub(super) fn draw_beside_ring(
     }
     let p = view.palette;
     let strong = view.high_contrast;
+    let accent = p.mark_accent(FileMark::Favorite);
     for (chip, pill) in view.favorites.chips.iter().zip(pills(view.favorites)) {
         let Pill { x, y, w, on_right } = pill;
         let (mid_x, mid_y) = (x + w * 0.5, y + PILL_H * 0.5);
@@ -176,13 +177,13 @@ pub(super) fn draw_beside_ring(
         color(cr, p.capsule_fill(), material.ring_opacity(1.02) * alpha);
         cr.fill_preserve()?;
         if lit {
-            color(cr, p.accent_files, if chip.pressed { 0.30 } else { 0.20 } * alpha);
+            color(cr, accent, if chip.pressed { 0.30 } else { 0.20 } * alpha);
             cr.fill_preserve()?;
         }
         let (rim, rim_alpha, rim_w) = if lit {
-            (p.accent_files, if strong { 1.0 } else { 0.88 }, if strong { 1.7 } else { 1.2 })
+            (accent, if strong { 1.0 } else { 0.88 }, if strong { 1.7 } else { 1.2 })
         } else {
-            (p.capsule_rim(), if strong { 1.0 } else { 0.52 }, if strong { 1.6 } else { 1.0 })
+            (accent, if strong { 1.0 } else { 0.52 }, if strong { 1.6 } else { 1.0 })
         };
         color(cr, rim, rim_alpha * alpha);
         cr.set_line_width(rim_w);
@@ -194,7 +195,7 @@ pub(super) fn draw_beside_ring(
             (true, true) => x + 9.0,
             (true, false) => x + w - 24.0,
         };
-        color(cr, p.accent_files, 0.96 * alpha);
+        color(cr, accent, 0.96 * alpha);
         draw_icon(cr, chip.icon, icon_x, mid_y, 15.0)?;
 
         if pill.shows_label() {
@@ -278,7 +279,7 @@ pub(super) fn draw_sidebar(
 
     let pitch = b.favorite_pitch(view.favorites.chips.len());
     let (x, w, h) = (left + 10.0, SIDEBAR - 20.0, pitch - ROW_GAP);
-    let accent = p.accent_files;
+    let accent = p.mark_accent(FileMark::Favorite);
     for (i, chip) in view.favorites.chips.iter().enumerate() {
         let cy = top + ROW_TOP + pitch * (i as f64 + 0.5);
         if chip.active || chip.hovered || chip.pressed {

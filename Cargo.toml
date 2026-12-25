@@ -1,6 +1,6 @@
 [package]
 name = "recircles"
-version = "2.2.0"
+version = "2.2.1"
 edition = "2024"
 rust-version = "1.89"
 description = "A radial file picker, application launcher and window switcher for Wayland"

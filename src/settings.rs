@@ -575,6 +575,7 @@ pub enum SettingsAction {
     AddMainMenuEntry(String),
     ImportMenuFile(PathBuf),
     SetFileSort(FileSort),
+    ToggleFoldersFirst,
     ResetFilesSettings,
     ToggleAppRenameMode,
     ResetAppsSettings,
@@ -1202,8 +1203,13 @@ fn build_main_menu_entry_items(config: &AppConfig, index: usize) -> Vec<Settings
             items.push(SettingsItem {
                 label: "Settings".into(),
                 detail: format!(
-                    "Sort: {} · Last opened: {}",
+                    "Sort: {} · Folders first: {} · Last opened: {}",
                     config.files.sort.label(),
+                    if config.files.folders_first {
+                        "On"
+                    } else {
+                        "Off"
+                    },
                     config.files.last_opened
                 ),
                 icon: Icon::Settings,
@@ -1254,6 +1260,13 @@ fn build_files_settings_items(files: &FilesConfig) -> Vec<SettingsItem> {
             action: SettingsAction::OpenView(SettingsView::FilesSort),
             secondary_action: None,
         },
+        toggle_item(
+            "Folders First",
+            files.folders_first,
+            "Show folders before files in every directory",
+            "Mix folders and files using the selected sort order",
+            SettingsAction::ToggleFoldersFirst,
+        ),
         SettingsItem {
             label: "Last Opened".into(),
             detail: if last_opened == 0 {
@@ -1799,15 +1812,20 @@ mod tests {
         let third_entry = build_items(&cfg, &store, &SettingsView::MainMenuEntry(2));
         assert_eq!(third_entry.len(), 5);
 
-        // Files Settings has Sort Files, Last Opened, Reset
+        // Files Settings has Sort Files, Folders First, Last Opened, Reset
         let files_settings = build_items(&cfg, &store, &SettingsView::FilesSettings);
-        assert_eq!(files_settings.len(), 3);
+        assert_eq!(files_settings.len(), 4);
         assert_eq!(
             files_settings[0].action,
             SettingsAction::OpenView(SettingsView::FilesSort)
         );
         assert_eq!(
             files_settings[1].action,
+            SettingsAction::ToggleFoldersFirst
+        );
+        assert!(files_settings[1].active);
+        assert_eq!(
+            files_settings[2].action,
             SettingsAction::AdjustSlider(SliderField::FilesRecent)
         );
 
