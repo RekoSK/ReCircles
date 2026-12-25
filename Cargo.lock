@@ -830,7 +830,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "recircles"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aes",
  "crc32fast",
@@ -853,8 +853,8 @@ dependencies = [
 
 [[package]]
 name = "reko-lib"
-version = "1.1.0"
-source = "git+https://github.com/RekoSK/ReLib?rev=013d27c603480bdeb32777799187f6114cf909fa#013d27c603480bdeb32777799187f6114cf909fa"
+version = "2.0.0"
+source = "git+https://github.com/RekoSK/ReLib?rev=264ac6315c55076b27840f5f0798aa854e848910#264ac6315c55076b27840f5f0798aa854e848910"
 dependencies = [
  "gtk",
  "serde",

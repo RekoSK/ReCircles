@@ -47,7 +47,7 @@ pub fn default_main_menu() -> Vec<MainMenuEntry> {
 
 pub const MAX_LAST_OPENED: u8 = 8;
 pub const DEFAULT_LAST_OPENED: u8 = 3;
-pub const MAX_FAVORITE_FILES: usize = 7;
+pub const MAX_FAVORITE_FILES: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3013,7 +3013,7 @@ mod tests {
     }
 
     #[test]
-    fn favorites_config_deduplicates_normalizes_caps_files_at_seven_and_updates_on_rename() {
+    fn favorites_config_deduplicates_normalizes_caps_files_at_eight_and_updates_on_rename() {
         let mut files_cfg = FilesConfig {
             favorites: vec![
                 "".into(),
@@ -3027,6 +3027,7 @@ mod tests {
                 "/tmp/f".into(),
                 "/tmp/g".into(),
                 "/tmp/h".into(),
+                "/tmp/i".into(),
             ],
             ..Default::default()
         };
@@ -3035,12 +3036,13 @@ mod tests {
         assert_eq!(
             files_cfg.favorites,
             vec![
-                "/tmp/a", "/tmp/b", "/tmp/c", "/tmp/d", "/tmp/e", "/tmp/f", "/tmp/g"
+                "/tmp/a", "/tmp/b", "/tmp/c", "/tmp/d", "/tmp/e", "/tmp/f", "/tmp/g",
+                "/tmp/h"
             ]
         );
         assert!(files_cfg.is_favorite(Path::new("/tmp/a")));
         assert!(files_cfg.is_favorite(Path::new("/tmp/a/")));
-        assert!(!files_cfg.is_favorite(Path::new("/tmp/h")));
+        assert!(!files_cfg.is_favorite(Path::new("/tmp/i")));
         assert!(files_cfg.replace_favorite_path(Path::new("/tmp/b"), Path::new("/tmp/b-renamed")));
         assert!(files_cfg.is_favorite(Path::new("/tmp/b-renamed")));
         assert!(!files_cfg.is_favorite(Path::new("/tmp/b")));

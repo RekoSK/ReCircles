@@ -104,6 +104,35 @@ fn file_entry(path: PathBuf) -> FileEntry {
     }
 }
 
+/// The favorites that still exist, in their saved order.
+pub fn favorites(config: &FilesConfig) -> Vec<FileEntry> {
+    config
+        .favorites
+        .iter()
+        .take(MAX_FAVORITE_FILES)
+        .filter_map(|raw| {
+            let path = PathBuf::from(raw);
+            let meta = fs::metadata(&path).ok()?;
+            if meta.is_dir() {
+                Some(dir_entry(path, false))
+            } else {
+                meta.is_file().then(|| file_entry(path))
+            }
+        })
+        .collect()
+}
+
+/// Whether the folder `query` shows is `folder`. Compares names only, without reading the disk.
+pub fn query_shows_folder(query: &str, folder: &Path) -> bool {
+    if query.is_empty() {
+        return false;
+    }
+    let Ok(path) = resolve_query_path(query) else {
+        return false;
+    };
+    path == folder || (!query.ends_with('/') && path.parent() == Some(folder))
+}
+
 pub fn entries(query: &str, history: &History, config: &FilesConfig) -> io::Result<Vec<FileEntry>> {
     let last_opened = usize::from(config.last_opened.min(MAX_LAST_OPENED));
     if query.is_empty() {
@@ -122,33 +151,13 @@ pub fn entries(query: &str, history: &History, config: &FilesConfig) -> io::Resu
             result.push(dir_entry(home, true));
         }
 
-        for raw in config.favorites.iter().take(MAX_FAVORITE_FILES) {
-            if result.len() >= PAGE_SIZE {
-                break;
+        // Favorites have their own place beside the menu, so recent folders skip them.
+        for raw in &config.favorites {
+            let path = PathBuf::from(raw);
+            if let Ok(canon) = path.canonicalize() {
+                seen_canon.insert(canon);
             }
-            let fav_path = PathBuf::from(raw);
-            let Ok(meta) = fs::metadata(&fav_path) else {
-                continue;
-            };
-            let is_dir = meta.is_dir();
-            if !is_dir && !meta.is_file() {
-                continue;
-            }
-            let canon = fav_path.canonicalize().ok();
-            if seen_raw.contains(&fav_path)
-                || canon.as_ref().is_some_and(|c| seen_canon.contains(c))
-            {
-                continue;
-            }
-            seen_raw.insert(fav_path.clone());
-            if let Some(c) = canon {
-                seen_canon.insert(c);
-            }
-            if is_dir {
-                result.push(dir_entry(fav_path, false));
-            } else {
-                result.push(file_entry(fav_path));
-            }
+            seen_raw.insert(path);
         }
 
         let remaining = PAGE_SIZE.saturating_sub(result.len());
@@ -721,12 +730,11 @@ mod tests {
     }
 
     #[test]
-    fn favorite_folders_and_files_appear_after_home_and_cap_recent_folders_at_eight() {
+    fn favorites_have_their_own_list_and_leave_the_first_ring_to_recent_folders() {
         let base = env::temp_dir().join(format!("recircles-favorites-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let mut history = History::from_dir(base.join("state")).unwrap();
-
         let mut dirs = Vec::new();
         for i in 0..9 {
             let dir = base.join(format!("folder-{i:02}"));
@@ -734,79 +742,47 @@ mod tests {
             history.record_path(&dir).unwrap();
             dirs.push(dir);
         }
-        let fav_file = base.join("notes.txt");
-        fs::write(&fav_file, "hello").unwrap();
-        let missing = base.join("does-not-exist");
-
-        let home_exists = env::var_os("HOME")
-            .map(PathBuf::from)
-            .is_some_and(|p| p.is_dir());
-        let start_idx = usize::from(home_exists);
-
-        // Favorite 2 folders (one also in recents) + 1 file + 1 missing path.
+        let file = base.join("notes.txt");
+        fs::write(&file, "hello").unwrap();
+        let text = |path: &Path| path.to_str().unwrap().to_owned();
         let mut cfg = FilesConfig {
             favorites: vec![
-                dirs[1].to_str().unwrap().to_owned(),
-                fav_file.to_str().unwrap().to_owned(),
-                missing.to_str().unwrap().to_owned(),
-                dirs[4].to_str().unwrap().to_owned(),
+                text(&dirs[1]),
+                text(&file),
+                text(&base.join("does-not-exist")),
+                text(&dirs[4]),
             ],
             ..Default::default()
         };
         cfg.validate();
 
-        let list = entries("", &history, &cfg).unwrap();
-        assert_eq!(list.len(), PAGE_SIZE);
-        if home_exists {
-            assert!(list[0].is_home);
-            assert_eq!(list[0].label(), "Home");
-        }
-        // Favorites come immediately after Home in saved order (missing path skipped).
-        assert_eq!(list[start_idx].label(), "folder-01");
-        assert!(list[start_idx].is_dir);
-        assert_eq!(list[start_idx + 1].label(), "notes.txt");
-        assert!(!list[start_idx + 1].is_dir);
+        // Saved order, without the missing path.
+        let shown = favorites(&cfg);
+        let labels: Vec<_> = shown.iter().map(FileEntry::label).collect();
+        assert_eq!(labels, ["folder-01", "notes.txt", "folder-04"]);
+        assert!(shown[0].is_dir && !shown[1].is_dir);
+
+        let recent: Vec<_> = entries("", &history, &cfg)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| !entry.is_home)
+            .map(|entry| entry.label())
+            .collect();
         assert_eq!(
-            list[start_idx + 1].completion.as_deref(),
-            fav_file.to_str()
+            recent,
+            ["folder-08", "folder-07", "folder-06", "folder-05", "folder-03", "folder-02", "folder-00"]
         );
-        assert_eq!(list[start_idx + 2].label(), "folder-04");
-        assert!(list[start_idx + 2].is_dir);
-
-        // Remaining slots filled by most recent non-favorite folders (no duplicates of folder-01 or folder-04).
-        let rest_labels: Vec<_> = list[start_idx + 3..].iter().map(FileEntry::label).collect();
-        assert!(!rest_labels.contains(&"folder-01".to_owned()));
-        assert!(!rest_labels.contains(&"folder-04".to_owned()));
-        assert_eq!(rest_labels[0], "folder-08");
-        assert_eq!(rest_labels[1], "folder-07");
-
-        // 7 favorites + Home = 8 items total, pushing out all non-favorite recents.
-        let mut full_favs = FilesConfig {
-            favorites: (0..7)
-                .map(|i| dirs[i].to_str().unwrap().to_owned())
-                .collect(),
-            ..Default::default()
-        };
-        full_favs.validate();
-        let full_list = entries("", &history, &full_favs).unwrap();
-        assert_eq!(full_list.len(), PAGE_SIZE);
-        if home_exists {
-            assert!(full_list[0].is_home);
-            let fav_labels: Vec<_> = full_list[1..].iter().map(FileEntry::label).collect();
-            assert_eq!(
-                fav_labels,
-                vec![
-                    "folder-00",
-                    "folder-01",
-                    "folder-02",
-                    "folder-03",
-                    "folder-04",
-                    "folder-05",
-                    "folder-06"
-                ]
-            );
-        }
-
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_favorite_is_current_while_its_own_folder_is_shown() {
+        let folder = Path::new("/srv/media");
+        assert!(query_shows_folder("/srv/media/", folder));
+        assert!(query_shows_folder("/srv/media", folder));
+        assert!(query_shows_folder("/srv/media/hol", folder));
+        assert!(!query_shows_folder("/srv/media/holiday/", folder));
+        assert!(!query_shows_folder("/srv/", folder));
+        assert!(!query_shows_folder("", folder));
     }
 }

@@ -3,7 +3,7 @@
 //! presentation geometry.
 use super::*;
 use crate::menu::{GRID_COLUMNS, GRID_ROWS, LIST_ROWS, PAGE_SIZE};
-use crate::motion::Sector;
+use crate::motion::{Layout, Sector};
 use crate::settings::SliderField;
 use gtk::cairo::LinearGradient;
 
@@ -18,6 +18,8 @@ const HEADER_QUERY: f64 = 80.0;
 pub(super) const BUBBLE_HEADER_EXTRA: f64 = PROGRESS_BUBBLE_H + 6.0;
 pub(super) const FOOTER: f64 = 34.0;
 const BOX_RADIUS: f64 = 20.0;
+/// Width of the favorites on the left of the grid.
+pub const SIDEBAR: f64 = 168.0;
 
 pub const WINDOW_DEFAULT_W: f64 = WIDTH;
 pub const WINDOW_DEFAULT_H: f64 = 468.0;
@@ -32,8 +34,9 @@ pub fn windowed_grid_dimensions(size: (f64, f64), ui_scale: f64) -> (usize, usiz
 pub fn windowed_grid_dimensions_with_bubble(
     size: (f64, f64),
     ui_scale: f64,
-    has_bubble: bool,
+    room: impl Into<Room>,
 ) -> (usize, usize) {
+    let Room { bubble: has_bubble, favorites } = room.into();
     let scale = if ui_scale.is_finite() {
         ui_scale.clamp(0.6, 2.0)
     } else {
@@ -42,9 +45,15 @@ pub fn windowed_grid_dimensions_with_bubble(
     let logical_w = (size.0 / scale).max(WINDOW_MIN_W);
     let logical_h = (size.1 / scale).max(WINDOW_MIN_H);
     let header_h = HEADER_QUERY + if has_bubble { BUBBLE_HEADER_EXTRA } else { 0.0 };
-    let cols = (((logical_w - LEFT - RIGHT_PAD) / CELL_W).floor() as usize).max(2);
+    let sidebar = if favorites { windowed_sidebar(logical_w) } else { 0.0 };
+    let cols = (((logical_w - sidebar - LEFT - RIGHT_PAD) / CELL_W).floor() as usize).max(2);
     let rows = (((logical_h - header_h - FOOTER) / CELL_H).floor() as usize).max(2);
     (cols, rows)
+}
+
+/// Width of the favorites beside a floating window's grid. A narrow window has no room for them.
+fn windowed_sidebar(width: f64) -> f64 {
+    if width >= SIDEBAR + WINDOW_MIN_W { SIDEBAR } else { 0.0 }
 }
 
 pub(super) const LIST_W: f64 = 368.0;
@@ -102,6 +111,9 @@ pub struct Bounds {
     pub(super) has_floating_bubble: bool,
     pub(super) grid_cols: usize,
     pub(super) grid_rows: usize,
+    /// Room the favorites take on the left right now.
+    pub(super) sidebar: f64,
+    pub(super) favorites: f64,
 }
 
 impl Bounds {
@@ -140,8 +152,38 @@ impl Bounds {
         motion: &Motion,
         input_h: f64,
         ui_scale: f64,
-        has_bubble: bool,
+        room: impl Into<Room>,
     ) -> Self {
+        let settled = (motion.list_rows_settled(), motion.circle_diameter_settled());
+        Self::for_layout(size, anchor, has_query, motion.layout(), settled, input_h, ui_scale, room.into())
+    }
+
+    /// Bounds the panel will have once `motion` has come to rest.
+    pub fn at_rest(
+        size: (f64, f64),
+        anchor: (f64, f64),
+        has_query: bool,
+        motion: &Motion,
+        input_h: f64,
+        ui_scale: f64,
+        room: impl Into<Room>,
+    ) -> Self {
+        let layout = motion.resting_layout();
+        Self::for_layout(size, anchor, has_query, layout, (true, true), input_h, ui_scale, room.into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_layout(
+        size: (f64, f64),
+        anchor: (f64, f64),
+        has_query: bool,
+        layout: Layout,
+        (list_rows_settled, circle_diameter_settled): (bool, bool),
+        input_h: f64,
+        ui_scale: f64,
+        room: Room,
+    ) -> Self {
+        let has_bubble = room.bubble;
         let user_scale = if ui_scale.is_finite() {
             ui_scale.clamp(0.6, 2.0)
         } else {
@@ -154,24 +196,28 @@ impl Bounds {
         };
         let grid_header = base_header + if has_bubble { BUBBLE_HEADER_EXTRA } else { 0.0 };
         let grid_h = grid_header + GRID_H + FOOTER;
-        let list_rows = motion.list_rows();
+        let list_rows = layout.list_rows;
         let list_h = base_header + list_rows * LIST_ROW_H + LIST_FOOTER;
 
-        let w_box = motion.box_mix().clamp(0.0, 1.0);
-        let w_list = motion.list_mix().clamp(0.0, 1.0);
-        let w_input = motion.input_mix().clamp(0.0, 1.0);
-        let w_circle = motion.circle_mix().clamp(0.0, 1.0);
+        let (w_box, w_list) = (layout.grid, layout.list);
+        let (w_input, w_circle) = (layout.input, layout.circle);
         let w_sum = w_box + w_list + w_input + w_circle;
         let t = w_sum.clamp(0.0, 1.0);
-        let circle_d = motion.circle_diameter();
+        let circle_d = layout.circle_diameter;
 
         let w_floating = w_list + w_input + w_circle;
         let has_inline_bubble = has_bubble && (w_sum <= 1e-6 || w_box >= w_floating);
         let has_floating_bubble = has_bubble && !has_inline_bubble;
 
+        let sidebar = if w_sum > 1e-6 {
+            SIDEBAR * layout.favorites * w_box / w_sum
+        } else {
+            0.0
+        };
         let (target_w, target_h, target_radius, header, footer) = if w_sum > 1e-6 {
             (
-                (w_box * WIDTH + w_list * LIST_W + w_input * INPUT_W + w_circle * circle_d) / w_sum,
+                (w_box * WIDTH + w_list * LIST_W + w_input * INPUT_W + w_circle * circle_d) / w_sum
+                    + sidebar,
                 (w_box * grid_h + w_list * list_h + w_input * input_h + w_circle * circle_d) / w_sum,
                 ((w_box + w_list + w_input) * BOX_RADIUS + w_circle * (circle_d * 0.5)) / w_sum,
                 (w_box * grid_header + w_list * base_header + w_input * INPUT_HEADER) / w_sum,
@@ -197,12 +243,12 @@ impl Bounds {
             .max(0.0);
         let center_x = |anchor_x: f64| {
             let margin = (fit_w / 2.0 + 8.0) * fit;
-            anchor_x.max(margin).min(size.0 - margin)
+            pixel_between(anchor_x, margin, size.0 - margin)
         };
         let center_y = |anchor_y: f64| {
             let top_margin = (target_h / 2.0 + float_top + 8.0) * fit;
             let bot_margin = (target_h / 2.0 + 8.0) * fit;
-            anchor_y.max(top_margin).min(size.1 - bot_margin)
+            pixel_between(anchor_y, top_margin, size.1 - bot_margin)
         };
         let ring = Geometry::new_scaled_with_bubble(
             size.0,
@@ -210,9 +256,9 @@ impl Bounds {
             anchor.0,
             anchor.1,
             user_scale,
-            has_bubble,
+            room,
         );
-        let scale = lerp(ring.scale, fit, t) * motion.scale();
+        let scale = lerp(ring.scale, fit, t);
         // Interpolate screen-space extents as well as the center on small outputs.
         let extent = |from, to| {
             lerp(from * ring.scale, to * fit, t) / lerp(ring.scale, fit, t).max(f64::EPSILON)
@@ -234,8 +280,8 @@ impl Bounds {
             header,
             footer,
             list_rows,
-            list_rows_settled: motion.list_rows_settled(),
-            circle_diameter_settled: motion.circle_diameter_settled(),
+            list_rows_settled,
+            circle_diameter_settled,
             scale,
             settled_scale: fit,
             t,
@@ -249,6 +295,8 @@ impl Bounds {
             has_floating_bubble,
             grid_cols: GRID_COLUMNS,
             grid_rows: GRID_ROWS,
+            sidebar,
+            favorites: layout.favorites,
         }
     }
 
@@ -267,8 +315,9 @@ impl Bounds {
         has_query: bool,
         motion: &Motion,
         ui_scale: f64,
-        has_bubble: bool,
+        room: impl Into<Room>,
     ) -> Self {
+        let has_bubble = room.into().bubble;
         let user_scale = if ui_scale.is_finite() {
             ui_scale.clamp(0.6, 2.0)
         } else {
@@ -277,8 +326,14 @@ impl Bounds {
         let scale = user_scale;
         let width = (size.0 / scale).max(1.0);
         let height = (size.1 / scale).max(1.0);
-        let (grid_cols, grid_rows) =
-            windowed_grid_dimensions_with_bubble(size, user_scale, has_bubble);
+        // Columns follow where the sidebar is heading, as the menu's pages do.
+        let favorites = motion.layout().favorites;
+        let sidebar = windowed_sidebar(width) * favorites;
+        let (grid_cols, grid_rows) = windowed_grid_dimensions_with_bubble(
+            size,
+            user_scale,
+            Room { bubble: has_bubble, favorites: motion.resting_layout().favorites > 0.5 },
+        );
         let w_box = motion.box_mix().clamp(0.0, 1.0);
         let w_list = motion.list_mix().clamp(0.0, 1.0);
         let w_input = motion.input_mix().clamp(0.0, 1.0);
@@ -301,7 +356,7 @@ impl Bounds {
             hole: 0.0,
             header,
             footer,
-            list_rows: motion.list_rows(),
+            list_rows: motion.layout().list_rows,
             list_rows_settled: motion.list_rows_settled(),
             circle_diameter_settled: true,
             scale,
@@ -317,13 +372,15 @@ impl Bounds {
             has_floating_bubble: false,
             grid_cols,
             grid_rows,
+            sidebar,
+            favorites,
         }
     }
 
     pub(super) fn inline_bubble_local(&self) -> (f64, f64) {
         let top = -self.height * 0.5;
         let bubble_cy = top + 40.0 + PROGRESS_BUBBLE_H * 0.5;
-        let bubble_w = (self.width - 36.0).clamp(160.0, 320.0);
+        let bubble_w = (self.width - self.sidebar - 36.0).clamp(160.0, 320.0);
         (bubble_cy, bubble_w)
     }
 
@@ -335,7 +392,7 @@ impl Bounds {
         if self.has_inline_bubble {
             let (cy_local, w) = self.inline_bubble_local();
             Some(bubble_abs_rect(
-                self.cx,
+                self.cx + self.sidebar * 0.5 * self.scale,
                 self.cy,
                 self.scale,
                 cy_local,
@@ -361,13 +418,17 @@ impl Bounds {
         (self.cx, self.cy)
     }
 
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
     pub fn with_shell_handled(mut self) -> Self {
         self.shell_handled = true;
         self
     }
 
-    pub fn morph_target(&self) -> MorphTarget {
-        MorphTarget {
+    pub fn glass_target(&self) -> GlassTarget {
+        GlassTarget {
             rect: MorphRect {
                 cx: self.cx,
                 cy: self.cy,
@@ -376,7 +437,8 @@ impl Bounds {
                 radius: self.radius * self.scale,
             },
             hole: self.hole * self.scale,
-            prefer_ring_opacity: self.t < 0.5,
+            ring: self.t < 0.5,
+            unit: self.scale,
         }
     }
 
@@ -390,7 +452,7 @@ impl Bounds {
 
     pub(super) fn grid_cell_size(&self) -> (f64, f64) {
         if self.windowed {
-            let cw = ((self.width - LEFT - RIGHT_PAD).max(CELL_W)) / self.grid_cols as f64;
+            let cw = ((self.width - self.sidebar - LEFT - RIGHT_PAD).max(CELL_W)) / self.grid_cols as f64;
             let ch = self.grid_body_h() / self.grid_rows as f64;
             (cw, ch)
         } else {
@@ -419,7 +481,7 @@ impl Bounds {
     fn tile(&self, sector: &Sector<'_>) -> Tile {
         let index = sector.slot.grid_index();
         let (cw, ch) = self.grid_cell_size();
-        let gx = LEFT + (index % self.grid_cols) as f64 * cw + cw * 0.5 - self.width * 0.5;
+        let gx = self.sidebar + LEFT + (index % self.grid_cols) as f64 * cw + cw * 0.5 - self.width * 0.5;
         let gy = self.grid_top() + (index / self.grid_cols) as f64 * ch + ch * 0.5;
         let (x, y, emerge_alpha, emerge_scale) = if sector.slot.born_in_box() {
             let expand = lerp(0.76, 1.0, self.box_t);
@@ -917,7 +979,8 @@ impl Bounds {
             } else {
                 TOP
             };
-            hw = hw.max((SIDE + 4.0) * self.scale);
+            let side = if self.favorites > 0.0 { favorites::RING_REACH } else { SIDE + 4.0 };
+            hw = hw.max(side * self.scale);
             hh_top = hh_top.max((top_cap + 4.0) * self.scale);
             hh_bot = hh_bot.max((BOTTOM + 4.0) * self.scale);
         }
@@ -1054,6 +1117,15 @@ pub(super) fn draw_soft_divider(
     cr.stroke()
 }
 
+/// A soft divider that leaves out the favorites on the left.
+fn draw_grid_divider(cr: &Context, b: Bounds, y: f64, rgb: Rgb, alpha: f64) -> Result<(), cairo::Error> {
+    color(cr, rgb, alpha);
+    cr.set_line_width(1.0);
+    cr.move_to(b.sidebar + 20.0 - b.width / 2.0, y);
+    cr.line_to(b.width / 2.0 - 20.0, y);
+    cr.stroke()
+}
+
 pub struct GridState {
     pub first: usize,
     pub total: usize,
@@ -1168,6 +1240,7 @@ struct SettledBoxKey {
     radius: u64,
     header: u64,
     footer: u64,
+    sidebar: u64,
     draw_dividers: bool,
     windowed: bool,
     material: Material,
@@ -1221,6 +1294,7 @@ fn draw_settled_shell_cached(
         radius: b.radius.to_bits(),
         header: if draw_dividers { b.header.to_bits() } else { 0 },
         footer: if draw_dividers { b.footer.to_bits() } else { 0 },
+        sidebar: b.sidebar.to_bits(),
         draw_dividers,
         windowed: b.windowed,
         material,
@@ -1258,17 +1332,17 @@ fn draw_settled_shell_cached(
             }
             draw_box_glass(&ctx, b, material, p)?;
             if draw_dividers {
-                draw_soft_divider(
+                draw_grid_divider(
                     &ctx,
-                    b.width,
+                    b,
                     b.grid_top() - 4.0,
                     p.divider,
                     if high_contrast { 0.45 } else { 0.14 },
                 )?;
                 if b.footer >= 28.0 {
-                    draw_soft_divider(
+                    draw_grid_divider(
                         &ctx,
-                        b.width,
+                        b,
                         b.height / 2.0 - b.footer + 2.0,
                         p.divider,
                         if high_contrast { 0.40 } else { 0.11 },
@@ -1498,6 +1572,36 @@ fn draw_tile(
     cr.restore()
 }
 
+/// The progress bubble above a panel whose glass is still moving.
+pub(super) fn draw_bubble_beside_glass(
+    cr: &Context,
+    b: Bounds,
+    view: &View<'_>,
+    blur: &Region,
+    alpha: f64,
+) -> Result<(), cairo::Error> {
+    if !b.has_floating_bubble || b.scale <= 0.0 || alpha <= 0.004 {
+        return Ok(());
+    }
+    let _raster_guard = RasterScaleGuard::new(b.settled_scale);
+    let area = b.damage_rect();
+    let blur = (alpha > 0.5).then_some(blur);
+    with_scratch_group(
+        cr,
+        area.x().into(),
+        area.y().into(),
+        area.width().into(),
+        ((PROGRESS_BUBBLE_BAND + 24.0) * b.scale).ceil(),
+        alpha,
+        |cr| {
+            configure_crisp_context(cr);
+            cr.translate(b.cx, b.cy);
+            cr.scale(b.scale, b.scale);
+            draw_panel_progress_bubble(cr, b, view, Material::for_view(view), blur, 0.0)
+        },
+    )
+}
+
 pub(super) fn draw_panel_progress_bubble(
     cr: &Context,
     b: Bounds,
@@ -1517,9 +1621,11 @@ pub(super) fn draw_panel_progress_bubble(
             return Ok(());
         }
         let (bubble_cy, bubble_w) = b.inline_bubble_local();
+        cr.save()?;
+        cr.translate(b.sidebar * 0.5, 0.0);
         let rect = draw_progress_capsule(
             cr,
-            b.cx,
+            b.cx + b.sidebar * 0.5 * b.scale,
             b.cy,
             b.scale,
             bubble_cy,
@@ -1532,6 +1638,7 @@ pub(super) fn draw_panel_progress_bubble(
             None,
             inline_alpha,
         )?;
+        cr.restore()?;
         if let Some(slot) = pb.bubble_rect {
             slot.set(Some(rect));
         }
@@ -1567,7 +1674,7 @@ fn draw_inline_progress_bar(
     p: &Palette,
     center_y: f64,
 ) -> Result<(), cairo::Error> {
-    let bar_w = (b.width - 96.0).clamp(180.0, 340.0);
+    let bar_w = (b.width - b.sidebar - 96.0).clamp(180.0, 340.0);
     let x = -bar_w * 0.5;
     let y = center_y;
     draw_cached_label(
@@ -1694,15 +1801,16 @@ pub fn draw(
         let full_progress = view
             .progress
             .filter(|pb| pb.full_view || view.motion.loading_pose().is_some());
-        let spinner_scale = (body_h.min(b.width - 40.0) / 380.0).clamp(0.38, 0.68);
+        let spinner_scale = (body_h.min(b.width - b.sidebar - 40.0) / 380.0).clamp(0.38, 0.68);
         let spinner_cy = if full_progress.is_some() {
             body_cy - 24.0
         } else {
             body_cy
         };
         cr.save()?;
-        cr.rectangle(-b.width * 0.5, body_top, b.width, body_h);
+        cr.rectangle(b.sidebar - b.width * 0.5, body_top, b.width - b.sidebar, body_h);
         cr.clip();
+        cr.translate(b.sidebar * 0.5, 0.0);
         drew_inline_loading = draw_loading_spinner_inline(cr, view, spinner_cy, spinner_scale)?;
         if let Some(pb) = full_progress {
             let pb_y = if drew_inline_loading {
@@ -1731,7 +1839,7 @@ pub fn draw(
             b.windowed && (nav_slide.abs() > 0.05 || (win_settle - 1.0).abs() > 0.001);
         if body_transform {
             cr.save()?;
-            cr.rectangle(-b.width * 0.5, body_top, b.width, body_h);
+            cr.rectangle(b.sidebar - b.width * 0.5, body_top, b.width - b.sidebar, body_h);
             cr.clip();
             cr.translate(nav_slide, body_cy);
             if (win_settle - 1.0).abs() > 0.001 {
@@ -1764,8 +1872,9 @@ pub fn draw(
         smoothstep(0.65, 0.96, b.box_t)
     };
     if box_chrome > 0.0 {
-        let x = -b.width / 2.0 + 20.0;
+        let x = b.sidebar - b.width / 2.0 + 20.0;
         let top = -b.height / 2.0;
+        favorites::draw_sidebar(cr, b, view, box_chrome)?;
 
         let range_text = if !drew_inline_loading && grid.total > 0 {
             format!(
@@ -1842,9 +1951,9 @@ pub fn draw(
             box_chrome
         };
         if !view.query.is_empty() && query_alpha > 0.005 {
-            let bar_x = -b.width / 2.0 + 18.0;
+            let bar_x = b.sidebar - b.width / 2.0 + 18.0;
             let bar_y = top + 40.0 + if b.has_inline_bubble { BUBBLE_HEADER_EXTRA } else { 0.0 };
-            let bar_w = b.width - 36.0;
+            let bar_w = b.width - b.sidebar - 36.0;
             let bar_h = 28.0;
             with_scratch_group(
                 cr,
@@ -1887,9 +1996,9 @@ pub fn draw(
         }
 
         if !settled {
-            draw_soft_divider(
+            draw_grid_divider(
                 cr,
-                b.width,
+                b,
                 b.grid_top() - 4.0,
                 p.divider,
                 (if view.high_contrast { 0.45 } else { 0.14 }) * box_chrome,
@@ -1932,9 +2041,9 @@ pub fn draw(
         }
 
         if !settled {
-            draw_soft_divider(
+            draw_grid_divider(
                 cr,
-                b.width,
+                b,
                 b.height / 2.0 - FOOTER + 2.0,
                 p.divider,
                 (if view.high_contrast { 0.40 } else { 0.11 }) * box_chrome,
@@ -1949,7 +2058,7 @@ pub fn draw(
                 false,
                 x,
                 b.height / 2.0 - FOOTER / 2.0 + 1.0,
-                b.width - 40.0,
+                b.width - b.sidebar - 40.0,
                 EllipsizeMode::Middle,
                 p.text_suggestion,
                 0.95 * box_chrome,
@@ -2946,7 +3055,7 @@ pub fn draw_input(
             let ring_y = ITEM_RADIUS * angle.sin();
             let index = slot.grid_index();
             let (cw, ch) = b.grid_cell_size();
-            let gx = LEFT + (index % b.grid_cols) as f64 * cw + cw * 0.5 - b.width * 0.5;
+            let gx = b.sidebar + LEFT + (index % b.grid_cols) as f64 * cw + cw * 0.5 - b.width * 0.5;
             let gy = b.grid_top() + (index / b.grid_cols) as f64 * ch + ch * 0.5;
             let right_pad = if has_scrollbar { 20.0 } else { 14.0 };
             let rx = (14.0 - right_pad) * 0.5;
@@ -3812,6 +3921,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             draw(
                 &Context::new(&image).unwrap(),
@@ -3914,6 +4024,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             draw(&cr, bounds, &view, &grid).unwrap();
             drop(cr);
@@ -4002,6 +4113,7 @@ mod tests {
             staging_badge: None,
             progress: None,
             drives: &[],
+            favorites: Default::default(),
         };
         let grid = GridState {
             first: 0,
@@ -4137,6 +4249,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             let region = draw_input(&cr, bounds, &view, &input).unwrap();
             assert!(!region.is_empty());
@@ -4222,6 +4335,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             let region = draw_list(&cr, bounds, &view, &list).unwrap();
             assert!(!region.is_empty());
@@ -4343,6 +4457,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             draw(&cr, bounds, &view, &grid).unwrap();
             drop(cr);
@@ -4418,6 +4533,7 @@ mod tests {
             staging_badge: None,
             progress: None,
             drives: &[],
+            favorites: Default::default(),
         };
         let region = draw_input(&cr, bounds, &view, &input).unwrap();
         assert!(!region.is_empty());
@@ -4643,6 +4759,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             draw(&cr, bounds, &view, &grid).unwrap();
         }
@@ -4703,6 +4820,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             draw_input(&cr, ibounds, &view, &input).unwrap();
         }
@@ -4754,6 +4872,7 @@ mod tests {
             staging_badge: None,
             progress: None,
             drives: &[],
+            favorites: Default::default(),
         };
         let mask = draw_slider(&cr, bounds, &view, &s).unwrap();
         assert!(!mask.is_empty());
@@ -4827,6 +4946,7 @@ mod tests {
                 }),
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             let mask = draw(&cr, bounds, &view, &grid).unwrap();
             assert!(!mask.is_empty());
@@ -4926,6 +5046,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             }
         }
         assert!(!draw(&cr, b, &make_view(&motion, &palette), &grid).unwrap().is_empty());
@@ -4941,6 +5062,70 @@ mod tests {
         let multi = render_file_drag_icon(&palette, Icon::Folder, "Photos", 4, false, 2)
             .expect("multi drag icon");
         assert!(multi.width() > single.width());
+    }
+
+    #[test]
+    fn progress_bubble_stays_above_a_panel_while_its_glass_moves() {
+        let palette = Palette::default();
+        let mut motion = Motion::default();
+        motion.update(items(4), None, false);
+        let size = (900.0, 700.0);
+        let geom = Geometry::new_scaled_with_bubble(size.0, size.1, 450.0, 350.0, 1.0, true);
+        motion.guide_glass(ring_target(&geom, &motion), true);
+        motion.set_list(true, 4);
+        let resting = Bounds::at_rest(size, (450.0, 350.0), false, &motion, INPUT_H, 1.0, true);
+        assert!(motion.guide_glass(resting.glass_target(), true));
+        for _ in 0..30 {
+            motion.advance(1.0 / 144.0);
+        }
+        assert!(motion.glass_pose().is_some());
+        let bubble = Cell::new(None);
+        let view = View {
+            motion: &motion,
+            palette: &palette,
+            count: 4,
+            pressed: None,
+            title: "Choose",
+            query: "",
+            suggestion: "",
+            status: "",
+            page: None,
+            high_contrast: false,
+            solid: false,
+            translucency: 60,
+            blur: true,
+            blur_available: true,
+            loading_accent: None,
+            focus_item_accent: false,
+            staging_badge: None,
+            progress: Some(ProgressBar {
+                title: "Copying",
+                fraction: Some(0.5),
+                phase: 0.0,
+                label: "",
+                percent: "50%",
+                accent: palette.accent_files,
+                full_view: false,
+                bubble_rect: Some(&bubble),
+            }),
+            drives: &[],
+            favorites: Default::default(),
+        };
+        let bounds =
+            Bounds::new_scaled_with_options(size, (450.0, 350.0), false, &motion, INPUT_H, 1.0, true);
+        let list = ListState { first: 0, total: 4, selected: None, dragging_thumb: false };
+        let panel = |cr: &Context, b: Bounds| draw_list(cr, b, &view, &list);
+        let mut surface = ImageSurface::create(Format::ARgb32, 900, 700).unwrap();
+        {
+            let cr = Context::new(&surface).unwrap();
+            draw_picker(&cr, &geom, &view, 900, None, Some(bounds), &panel).unwrap();
+        }
+        let (x, y, w, h) = bounds.bubble_rect().expect("the list floats its bubble");
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let middle = (y + h * 0.5) as usize * stride + (x + w * 0.5) as usize * 4 + 3;
+        assert!(data[middle] > 60, "the bubble vanished: {}", data[middle]);
+        assert!(bubble.get().is_some());
     }
 
     #[test]
@@ -5018,6 +5203,7 @@ mod tests {
                     staging_badge: None,
                     progress: Some(make_pb(&grid_motion, palette.accent_wifi, &slot)),
                     drives: &[],
+                    favorites: Default::default(),
                 };
                 let grid = GridState {
                     first: 0,
@@ -5102,6 +5288,7 @@ mod tests {
                 staging_badge: None,
                 progress: Some(make_pb(&win_motion, palette.accent_wifi, &slot)),
                 drives: &[],
+                favorites: Default::default(),
             };
             let grid = GridState {
                 first: 0,
@@ -5161,6 +5348,7 @@ mod tests {
                 staging_badge: None,
                 progress: Some(make_pb(&list_motion, palette.accent_wifi, &slot)),
                 drives: &[],
+                favorites: Default::default(),
             };
             let list = ListState {
                 first: 0,

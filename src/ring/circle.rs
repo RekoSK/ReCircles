@@ -2010,7 +2010,7 @@ pub fn draw_circle(
     if b.windowed {
         state.ensure_layout_rect(b.width, b.height, b.header, b.footer, p);
     } else {
-        state.ensure_layout(view.motion.circle_diameter(), p);
+        state.ensure_layout(view.motion.layout().circle_diameter, p);
     }
 
     let settled = !b.shell_handled
@@ -2411,7 +2411,7 @@ fn draw_departing_items(
         let ring_y = ITEM_RADIUS * angle.sin();
         let index = slot.grid_index();
         let (cw, ch) = b.grid_cell_size();
-        let gx = LEFT + (index % b.grid_cols) as f64 * cw + cw * 0.5 - b.width * 0.5;
+        let gx = b.sidebar + LEFT + (index % b.grid_cols) as f64 * cw + cw * 0.5 - b.width * 0.5;
         let gy = b.grid_top() + (index / b.grid_cols) as f64 * ch + ch * 0.5;
         let right_pad = if has_scrollbar { 20.0 } else { 14.0 };
         let rx = (14.0 - right_pad) * 0.5;
@@ -3651,6 +3651,7 @@ mod tests {
 
     fn sample_view<'a>(motion: &'a Motion, palette: &'a Palette) -> View<'a> {
         View {
+            favorites: Default::default(),
             motion,
             palette,
             count: 0,

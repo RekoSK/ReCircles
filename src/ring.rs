@@ -1,10 +1,12 @@
 //! The ring uses logical pixels. Rendering and input share the same center,
-//! scale and clockwise sector boundaries, including during the opening spring.
+//! scale and clockwise sector boundaries.
 use crate::config::KeybindsConfig;
-use crate::island_morph::{MorphPose, MorphRect, MorphTarget};
-use crate::motion::{LoadingPose, Motion};
+use crate::glass::{GlassPose, GlassTarget};
+use crate::island_morph::MorphRect;
+use crate::motion::{EmptyRing, LoadingPose, Motion, WedgePose};
 pub mod circle;
 pub mod explorer;
+mod favorites;
 pub(crate) mod file_icons;
 use file_icons::FileIcon;
 use std::cell::{Cell, RefCell};
@@ -147,6 +149,7 @@ pub struct Item {
 
 pub use reko_lib::appearance::{Material, Palette, Rgb, lerp_rgb};
 use reko_lib::snake_progress::{SnakeBar, SnakeWave};
+use reko_lib::lens::{self, Bead, Glass, Outline, SOFT_GLOSS};
 use reko_lib::wayland_blur::rounded_rect_region;
 
 pub(crate) trait PaletteExt {
@@ -228,6 +231,22 @@ pub struct DriveChip<'a> {
     pub pressed: bool,
 }
 
+pub use favorites::{FavoriteChip, Favorites};
+
+/// What the picker keeps room for beside its menu.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Room {
+    /// The bubble of a running file operation.
+    pub bubble: bool,
+    pub favorites: bool,
+}
+
+impl From<bool> for Room {
+    fn from(bubble: bool) -> Self {
+        Self { bubble, favorites: false }
+    }
+}
+
 pub struct View<'a> {
     pub motion: &'a Motion,
     pub palette: &'a Palette,
@@ -252,6 +271,7 @@ pub struct View<'a> {
     pub staging_badge: Option<StagingBadge<'a>>,
     pub progress: Option<ProgressBar<'a>>,
     pub drives: &'a [DriveChip<'a>],
+    pub favorites: Favorites<'a>,
 }
 
 impl View<'_> {
@@ -299,8 +319,17 @@ impl View<'_> {
     }
 }
 
+/// The whole pixel nearest to `v` between `low` and `high`. A picker centred on one looks the
+/// same whether it is drawn directly or from a cached picture, so nothing shifts when it rests.
+pub(crate) fn pixel_between(v: f64, low: f64, high: f64) -> f64 {
+    let exact = v.max(low).min(high);
+    let whole = exact.round().max(low.ceil()).min(high.floor());
+    if whole >= low && whole <= high { whole } else { exact }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Geometry {
+    width: f64,
     center_x: f64,
     center_y: f64,
     scale: f64,
@@ -313,6 +342,7 @@ impl Geometry {
         Self::new_scaled(width, height, anchor_x, anchor_y, 1.0)
     }
 
+    #[cfg(test)]
     pub fn new_scaled(
         width: f64,
         height: f64,
@@ -329,8 +359,11 @@ impl Geometry {
         anchor_x: f64,
         anchor_y: f64,
         ui_scale: f64,
-        has_bubble: bool,
+        room: impl Into<Room>,
     ) -> Self {
+        let room = room.into();
+        let has_bubble = room.bubble;
+        let side = if room.favorites { SIDE.max(favorites::RING_SIDE) } else { SIDE };
         let user_scale = if ui_scale.is_finite() {
             ui_scale.clamp(0.6, 2.0)
         } else {
@@ -341,24 +374,21 @@ impl Geometry {
         } else {
             TOP
         };
-        let fit = (width / (2.0 * SIDE)).min(height / (top + BOTTOM));
+        let fit = (width / (2.0 * side)).min(height / (top + BOTTOM));
         let scale = fit.min(user_scale).max(0.0);
         // min/max tolerate the subpixel rounding of a perfectly fitted surface.
         Self {
-            center_x: anchor_x.max(SIDE * scale).min(width - SIDE * scale),
-            center_y: anchor_y.max(top * scale).min(height - BOTTOM * scale),
+            width,
+            center_x: pixel_between(anchor_x, side * scale, width - side * scale),
+            center_y: pixel_between(anchor_y, top * scale, height - BOTTOM * scale),
             scale,
             has_bubble,
         }
     }
 
-    pub fn scale(&self) -> f64 {
-        self.scale
-    }
-
     #[cfg(test)]
     pub fn ring_bubble_rect(&self, motion: &Motion) -> Option<(f64, f64, f64, f64)> {
-        let scale = self.scale * motion.scale();
+        let scale = self.scale;
         if scale <= 0.0 || !self.has_bubble || motion.loading_pose().is_some() {
             return None;
         }
@@ -374,8 +404,8 @@ impl Geometry {
         ))
     }
 
-    pub fn angle(&self, x: f64, y: f64, motion_scale: f64) -> Option<f64> {
-        let scale = self.scale * motion_scale;
+    pub fn angle(&self, x: f64, y: f64) -> Option<f64> {
+        let scale = self.scale;
         if scale <= 0.0 {
             return None;
         }
@@ -397,7 +427,7 @@ impl Geometry {
         if drives.is_empty() {
             return None;
         }
-        let scale = self.scale * motion.scale();
+        let scale = self.scale;
         if scale <= 0.0 {
             return None;
         }
@@ -417,7 +447,7 @@ impl Geometry {
     /// Conservative logical-pixel bounding rectangle covering the painted ring,
     /// its drop shadow, captions, and (when loading) 3D perspective expansion.
     pub fn damage_rect(&self, motion: &Motion) -> RectangleInt {
-        let scale = self.scale * motion.scale();
+        let scale = self.scale;
         if scale <= 0.0 {
             return RectangleInt::new(0, 0, 0, 0);
         }
@@ -431,6 +461,11 @@ impl Geometry {
             (SIDE.max(224.0), TOP.max(224.0), BOTTOM.max(224.0))
         } else {
             (SIDE + 4.0, top_base + 4.0, BOTTOM + 4.0)
+        };
+        let side = if motion.layout().favorites > 0.0 {
+            side.max(favorites::RING_REACH)
+        } else {
+            side
         };
         let x0 = (self.center_x - side * scale).floor() as i32 - 2;
         let y0 = (self.center_y - top * scale).floor() as i32 - 2;
@@ -663,12 +698,15 @@ fn sector(cr: &Context, start: f64, end: f64) {
 }
 
 fn ring_radii(motion: &Motion) -> Option<(f64, f64)> {
-    let empty = motion.empty_ring()?;
+    motion.empty_ring().map(empty_ring_radii)
+}
+
+fn empty_ring_radii(empty: EmptyRing) -> (f64, f64) {
     let target_outer = EMPTY_OUTER + EMPTY_OUTER_PULSE * empty.wave;
     let target_inner = EMPTY_INNER - EMPTY_INNER_PULSE * empty.wave;
     let outer = OUTER + (target_outer - OUTER) * empty.mix;
     let inner = INNER + (target_inner - INNER) * empty.mix;
-    Some((inner, outer))
+    (inner, outer)
 }
 
 fn caption_outer_radius(motion: &Motion) -> f64 {
@@ -1720,6 +1758,12 @@ fn draw_ring_rim(cr: &Context, high_contrast: bool, palette: &Palette) -> Result
 
 const RING_CACHE_HALF: f64 = 184.0;
 
+/// Half the size of a cached ring picture. It is a whole number of pixels, so that the middle of
+/// the ring lies between the same pixels as in a ring drawn directly.
+fn ring_cache_half(device_scale: f64) -> f64 {
+    (RING_CACHE_HALF * device_scale).ceil() / device_scale
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct RingMaterialKey {
     material: Material,
@@ -1749,6 +1793,7 @@ fn draw_ring_material_cached(
         static CACHE: RefCell<Option<(RingMaterialKey, ImageSurface)>> = const { RefCell::new(None) };
     }
     let (sx, sy) = raster_device_scale(cr);
+    let half = (ring_cache_half(sx), ring_cache_half(sy));
     let key = RingMaterialKey {
         material,
         top: rgb_bits(palette.ring_top),
@@ -1765,20 +1810,19 @@ fn draw_ring_material_cached(
         {
             return Ok(surf.clone());
         }
-        let dim_x = (RING_CACHE_HALF * 2.0 * sx).ceil() as i32;
-        let dim_y = (RING_CACHE_HALF * 2.0 * sy).ceil() as i32;
+        let (dim_x, dim_y) = ((half.0 * 2.0 * sx).round() as i32, (half.1 * 2.0 * sy).round() as i32);
         let surf = ImageSurface::create(Format::ARgb32, dim_x, dim_y)?;
         surf.set_device_scale(sx, sy);
         {
             let ctx = Context::new(&surf)?;
             configure_crisp_context(&ctx);
-            ctx.translate(RING_CACHE_HALF, RING_CACHE_HALF);
+            ctx.translate(half.0, half.1);
             ring_material(&ctx, material, palette)?;
         }
         *slot = Some((key, surf.clone()));
         Ok(surf)
     })?;
-    paint_surface(cr, &surface, -RING_CACHE_HALF, -RING_CACHE_HALF, 1.0)
+    paint_surface(cr, &surface, -half.0, -half.1, 1.0)
 }
 
 pub(crate) fn paint_surface(
@@ -1837,6 +1881,7 @@ fn draw_ring_rim_cached(
         static CACHE: RefCell<Option<(RingRimKey, ImageSurface)>> = const { RefCell::new(None) };
     }
     let (sx, sy) = raster_device_scale(cr);
+    let half = (ring_cache_half(sx), ring_cache_half(sy));
     let key = RingRimKey {
         high_contrast,
         rim_top: rgb_bits(palette.rim_top),
@@ -1851,20 +1896,19 @@ fn draw_ring_rim_cached(
         {
             return Ok(surf.clone());
         }
-        let dim_x = (RING_CACHE_HALF * 2.0 * sx).ceil() as i32;
-        let dim_y = (RING_CACHE_HALF * 2.0 * sy).ceil() as i32;
+        let (dim_x, dim_y) = ((half.0 * 2.0 * sx).round() as i32, (half.1 * 2.0 * sy).round() as i32);
         let surf = ImageSurface::create(Format::ARgb32, dim_x, dim_y)?;
         surf.set_device_scale(sx, sy);
         {
             let ctx = Context::new(&surf)?;
             configure_crisp_context(&ctx);
-            ctx.translate(RING_CACHE_HALF, RING_CACHE_HALF);
+            ctx.translate(half.0, half.1);
             draw_ring_rim(&ctx, high_contrast, palette)?;
         }
         *slot = Some((key, surf.clone()));
         Ok(surf)
     })?;
-    paint_surface(cr, &surface, -RING_CACHE_HALF, -RING_CACHE_HALF, 1.0)
+    paint_surface(cr, &surface, -half.0, -half.1, 1.0)
 }
 
 const LABEL_INNER_MARGIN: f64 = 3.0;
@@ -2866,7 +2910,9 @@ fn draw_sector_chrome(
         cr.fill()?;
     }
 
-    if (slot.focused() || pressed || focus > 0.005)
+    // While the highlight glides between sectors it is drawn once for all of them.
+    if view.motion.wedge().is_none()
+        && (slot.focused() || pressed || focus > 0.005)
         && let Some(face) = slot.faces.last()
     {
         let (base_tint, _) = view.item_accent_mixed(&face.item, slot.accent_mix(), pressed);
@@ -2973,16 +3019,21 @@ fn draw_sector_chrome(
     Ok(())
 }
 
+/// Draw the ring's items, and with `chrome` also the sectors they lie on.
 fn draw_sectors(
     cr: &Context,
     view: &View<'_>,
     palette: &Palette,
     alpha: f64,
+    chrome: bool,
 ) -> Result<(), cairo::Error> {
     if alpha <= 0.004 {
         return Ok(());
     }
     let count = view.count;
+    if chrome && let Some(wedge) = view.motion.wedge() {
+        draw_gliding_highlight(cr, view, &wedge, alpha)?;
+    }
     for sector_view in view.motion.sectors() {
         let slot = sector_view.slot;
         if slot.born_in_box() {
@@ -2991,7 +3042,9 @@ fn draw_sectors(
         let (start, end) = (sector_view.start, sector_view.end);
         let span = end - start;
         let pressed = slot.index.is_some() && slot.index == view.pressed;
-        draw_sector_chrome(cr, &sector_view, view, palette, alpha)?;
+        if chrome {
+            draw_sector_chrome(cr, &sector_view, view, palette, alpha)?;
+        }
         // Wide active sectors (up to 8 items: TAU/8 ≈ 0.785) already fit their
         // icon plates and fitted labels inside the wedge; skip Cairo's expensive
         // curved arc clip mask unless a wedge is shrinking or narrow.
@@ -3334,7 +3387,7 @@ fn draw_loading_ring_3d(
                 cr.clip();
                 cr.set_fill_rule(FillRule::Winding);
                 cr.transform(Matrix::new(ex.0, ex.1, ey.0, ey.1, o.0, o.1));
-                draw_sectors(cr, view, palette, sector_alpha)?;
+                draw_sectors(cr, view, palette, sector_alpha, true)?;
                 cr.restore()?;
             }
         }
@@ -3400,7 +3453,7 @@ fn ring_blur_region_cached(
 }
 
 fn draw_inner(cr: &Context, geom: &Geometry, view: &View<'_>) -> Result<Region, cairo::Error> {
-    let scale = geom.scale * view.motion.scale();
+    let scale = geom.scale;
     if scale <= 0.0 {
         return Ok(Region::create());
     }
@@ -3426,7 +3479,7 @@ fn draw_inner(cr: &Context, geom: &Geometry, view: &View<'_>) -> Result<Region, 
             cr.clip();
             let s = outer / OUTER;
             cr.scale(s, s);
-            draw_sectors(cr, view, palette, 1.0)?;
+            draw_sectors(cr, view, palette, 1.0, true)?;
             cr.restore()?;
         }
         draw_ring_rim_at(cr, inner, outer, view.high_contrast, palette)?;
@@ -3438,7 +3491,7 @@ fn draw_inner(cr: &Context, geom: &Geometry, view: &View<'_>) -> Result<Region, 
         } else {
             Region::create()
         };
-        draw_sectors(cr, view, palette, 1.0)?;
+        draw_sectors(cr, view, palette, 1.0, true)?;
         draw_ring_rim_cached(cr, view.high_contrast, palette)?;
         blur
     };
@@ -4124,6 +4177,8 @@ pub(crate) fn draw_captions_inner(
         }
     }
 
+    favorites::draw_beside_ring(cr, cx, cy, scale, view, material, blur, alpha)?;
+
     let show_drives = view.query.is_empty() && !view.drives.is_empty();
     if show_drives {
         draw_drive_pills(
@@ -4165,11 +4220,11 @@ pub fn draw(cr: &Context, geom: &Geometry, view: &View<'_>) -> Region {
     })
 }
 
-/// Live ring target geometry in surface-local logical pixels for ReIsland <-> ReCircles morphs.
-pub fn current_ring_target(geom: &Geometry, motion: &Motion) -> MorphTarget {
-    let scale = geom.scale * motion.scale();
-    let (inner, outer) = ring_radii(motion).unwrap_or((INNER, OUTER));
-    MorphTarget {
+/// Where the ring comes to rest, in surface pixels. An empty ring is smaller.
+pub fn ring_target(geom: &Geometry, motion: &Motion) -> GlassTarget {
+    let scale = geom.scale;
+    let (inner, outer) = motion.resting_empty_ring().map_or((INNER, OUTER), empty_ring_radii);
+    GlassTarget {
         rect: MorphRect {
             cx: geom.center_x,
             cy: geom.center_y,
@@ -4178,203 +4233,321 @@ pub fn current_ring_target(geom: &Geometry, motion: &Motion) -> MorphTarget {
             radius: outer * scale,
         },
         hole: inner * scale,
-        prefer_ring_opacity: true,
+        ring: true,
+        unit: scale,
     }
 }
 
-fn trace_morph_shell_path(cr: &Context, pose: MorphPose, inset: f64) {
-    let w = (pose.width - inset * 2.0).max(1.0);
-    let h = (pose.height - inset * 2.0).max(1.0);
-    let r = (pose.radius - inset).clamp(0.0, w.min(h) * 0.5);
-    cr.new_path();
-    rounded_rect(cr, pose.cx - w * 0.5, pose.cy - h * 0.5, w, h, r);
-    if pose.hole > 0.5 {
-        let hole = (pose.hole + inset).min(w.min(h) * 0.5);
-        cr.new_sub_path();
-        cr.arc(pose.cx, pose.cy, hole, 0.0, TAU);
-        cr.close_path();
-    }
-}
-
-/// Draw the continuous frosted-glass shell (exterior drop shadow + glass fill) for an
-/// active ReIsland <-> ReCircles morph and return its exact Wayland live-blur region.
-pub fn draw_island_morph_shell(
-    cr: &Context,
-    pose: MorphPose,
-    view: &View<'_>,
-) -> Result<Region, cairo::Error> {
-    let p = view.palette;
-    let material = Material::for_view(view);
-    let w = pose.width.max(1.0);
-    let h = pose.height.max(1.0);
-    let r = pose.radius.clamp(0.0, w.min(h) * 0.5);
-    let x = pose.cx - w * 0.5;
-    let y = pose.cy - h * 0.5;
-
-    cr.save()?;
-    configure_crisp_context(cr);
-
-    // Stepped soft drop shadow strictly outside the glass outline (matches ReIsland & ReCircles).
-    cr.save()?;
-    let pad_outer = 14.0;
-    cr.set_fill_rule(FillRule::EvenOdd);
-    cr.new_path();
-    cr.rectangle(
-        x - pad_outer,
-        y - pad_outer,
-        w + pad_outer * 2.0,
-        h + pad_outer * 2.0 + 4.0,
-    );
-    rounded_rect(cr, x, y, w, h, r);
-    cr.clip();
-    cr.set_fill_rule(FillRule::Winding);
-    cr.set_line_join(LineJoin::Round);
-    cr.set_line_width(2.8);
-    for (expand, weight) in [(1.4, 0.85), (4.0, 0.50), (6.6, 0.18)] {
-        cr.new_path();
-        rounded_rect(
-            cr,
-            x - expand,
-            y - expand + 1.0,
-            w + 2.0 * expand,
-            h + 2.0 * expand,
-            r + expand,
-        );
-        color(cr, p.shadow, 0.13 * weight);
-        cr.stroke()?;
-    }
-    cr.restore()?;
-
-    // Frosted glass fill seamlessly interpolating ReIsland panel opacity <-> ReCircles target opacity.
-    let target_opacity = if pose.prefer_ring_opacity {
-        material.ring_opacity(0.96)
-    } else {
-        material.panel_opacity()
-    };
-    let glass_alpha = explorer::lerp(material.panel_opacity(), target_opacity, pose.glass_mix);
-    cr.save()?;
-    cr.set_fill_rule(FillRule::EvenOdd);
-    trace_morph_shell_path(cr, pose, 0.0);
-    color(cr, p.ring_fill(), glass_alpha);
-    cr.fill()?;
-    cr.restore()?;
-
-    cr.restore()?;
-
-    let blur = if material.uses_compositor_blur() {
-        let region = rounded_rect_region(pose.cx, pose.cy, w, h, r);
-        if pose.hole > 0.5 {
-            let d = 2.0 * pose.hole;
-            let _ = region.subtract(&capsule_region(pose.cx, pose.cy, d, d));
-        }
-        region
-    } else {
-        Region::create()
-    };
-    Ok(blur)
-}
-
-/// Clip Cairo to the interior of the morphing glass shell (excluding any center hole).
-pub fn clip_island_morph_shell(cr: &Context, pose: MorphPose) {
-    cr.set_fill_rule(FillRule::EvenOdd);
-    trace_morph_shell_path(cr, pose, 1.0);
-    cr.clip();
-    cr.set_fill_rule(FillRule::Winding);
-}
-
-/// Draw crisp outer and inner-hole rims on top of clipped morph content.
-pub fn draw_island_morph_rim(
-    cr: &Context,
-    pose: MorphPose,
-    view: &View<'_>,
-) -> Result<(), cairo::Error> {
-    let p = view.palette;
-    let inset = explorer::lerp(0.5, 0.0, pose.glass_mix);
-    let w = (pose.width - inset * 2.0).max(1.0);
-    let h = (pose.height - inset * 2.0).max(1.0);
-    let r = (pose.radius - inset).clamp(0.0, w.min(h) * 0.5);
-    let rim_alpha = if view.high_contrast { 1.0 } else { 0.45 };
-    let line_w = if view.high_contrast { 1.8 } else { 1.0 };
-
-    cr.save()?;
-    configure_crisp_context(cr);
-    cr.new_path();
-    rounded_rect(cr, pose.cx - w * 0.5, pose.cy - h * 0.5, w, h, r);
-    color(cr, p.rim_stroke(), rim_alpha);
-    cr.set_line_width(line_w);
-    cr.stroke()?;
-
-    if pose.hole > 2.0 {
-        let hole_ref = (INNER * 0.65 * (pose.width / (2.0 * OUTER)).clamp(0.5, 2.0)).max(8.0);
-        let hole_alpha = explorer::smoothstep(2.0, hole_ref, pose.hole);
-        cr.new_path();
-        cr.arc(pose.cx, pose.cy, pose.hole, 0.0, TAU);
-        cr.close_path();
-        color(cr, p.rim_stroke(), hole_alpha * rim_alpha);
-        cr.set_line_width(line_w);
-        cr.stroke()?;
-    }
-    cr.restore()
-}
-
-/// Draw only the ring's sectors centered inside an active ReIsland <-> ReCircles morph shell.
-pub fn draw_ring_content_for_morph(
+/// Draw one frame of the picker and return the region the compositor should blur.
+///
+/// `panel` draws the current panel in surface pixels when there are `bounds` for one, otherwise
+/// the picker shows the ring. `damage` is the area the frame can touch.
+pub fn draw_picker(
     cr: &Context,
     geom: &Geometry,
-    pose: MorphPose,
+    view: &View<'_>,
+    surface_width: i32,
+    damage: Option<RectangleInt>,
+    bounds: Option<explorer::Bounds>,
+    panel: &dyn Fn(&Context, explorer::Bounds) -> Result<Region, cairo::Error>,
+) -> Result<Region, cairo::Error> {
+    let pose = view.motion.glass_pose().filter(|_| !view.motion.is_windowed());
+    let paint = |cr: &Context| -> Result<Region, cairo::Error> {
+        let Some(pose) = &pose else {
+            return match bounds {
+                Some(bounds) => panel(cr, bounds),
+                None => Ok(draw(cr, geom, view)),
+            };
+        };
+        let region = draw_glass(cr, pose, view, surface_width, |cr| {
+            let Some(bounds) = bounds else {
+                return draw_ring_in_glass(cr, geom, pose, view);
+            };
+            if pose.carries {
+                let (to, from) = (pose.center(), bounds.center());
+                cr.translate(to.0, to.1);
+                cr.scale(pose.content_scale, pose.content_scale);
+                cr.translate(-from.0, -from.1);
+            }
+            panel(cr, bounds.with_shell_handled())?;
+            draw_items_beside_panel(cr, bounds, view)
+        })?;
+        draw_captions_beside_glass(cr, geom, pose, view, &region)?;
+        if let Some(bounds) = bounds {
+            let alpha = pose.content_alpha * explorer::smoothstep(0.2, 0.9, view.motion.layout().panel());
+            explorer::draw_bubble_beside_glass(cr, bounds, view, &region, alpha)?;
+        }
+        Ok(region)
+    };
+    let wedge = view.motion.wedge().filter(|wedge| {
+        wedge.lift > 0.0 && bounds.is_none() && pose.as_ref().is_none_or(|pose| pose.placed)
+    });
+    let (Some(wedge), Some(rect)) = (wedge, damage) else {
+        return paint(cr);
+    };
+    // The gliding highlight is a lens over the finished ring, so the ring goes to a buffer that
+    // the lens can read.
+    let area = (rect.x().into(), rect.y().into(), rect.width().into(), rect.height().into());
+    let mut region = None;
+    lens::buffered(cr, area, |cr| {
+        region = Some(paint(cr)?);
+        draw_gliding_glass(cr, geom, view, &wedge)
+    })?;
+    Ok(region.unwrap_or_else(Region::create))
+}
+
+/// Draw the picker's glass while it moves, with `content` inside it, and return the region the
+/// compositor should blur. `content` draws in surface pixels.
+fn draw_glass(
+    cr: &Context,
+    pose: &GlassPose,
+    view: &View<'_>,
+    surface_width: i32,
+    content: impl FnOnce(&Context) -> Result<(), cairo::Error>,
+) -> Result<Region, cairo::Error> {
+    let material = Material::for_view(view);
+    let palette = view.palette;
+    let gloss = if view.high_contrast { 0.0 } else { pose.gloss };
+    let step = |panel: (f64, f64, f64), ring: (f64, f64, f64)| {
+        (
+            explorer::lerp(panel.0, ring.0, pose.ring),
+            explorer::lerp(panel.1, ring.1, pose.ring),
+            explorer::lerp(panel.2, ring.2, pose.ring),
+        )
+    };
+    let glass = Glass {
+        fill: palette.ring_fill(),
+        fill_alpha: explorer::lerp(material.panel_opacity(), material.ring_opacity(0.96), pose.ring),
+        rim: palette.rim_stroke(),
+        rim_alpha: if view.high_contrast { 1.0 } else { 0.45 },
+        rim_width: if view.high_contrast { 1.8 } else { 1.0 },
+        // ReIsland draws its hairline just inside the outline, the picker on it.
+        rim_offset: -0.5 * (1.0 - pose.gloss / SOFT_GLOSS),
+        shadow: palette.shadow,
+        shadow_steps: [
+            step((1.4, 2.8, 0.1105), (1.4, 2.6, 0.10)),
+            step((4.0, 2.8, 0.065), (3.8, 2.8, 0.055)),
+            step((6.6, 2.8, 0.0234), (6.4, 2.8, 0.024)),
+        ],
+        lift: pose.lift,
+        opacity: pose.opacity,
+        gloss,
+        bottom_fade: 0.0,
+    };
+    cr.save()?;
+    cr.scale(pose.unit, pose.unit);
+    lens::shell(cr, &pose.shape, &glass, |cr| {
+        if pose.content_alpha <= 0.004 {
+            return Ok(());
+        }
+        cr.scale(1.0 / pose.unit, 1.0 / pose.unit);
+        configure_crisp_context(cr);
+        let bounds = pose.damage_rect();
+        with_scratch_group(
+            cr,
+            bounds.x().into(),
+            bounds.y().into(),
+            bounds.width().into(),
+            bounds.height().into(),
+            pose.content_alpha,
+            content,
+        )
+    })?;
+    cr.restore()?;
+
+    let mut rects = Vec::new();
+    if material.uses_compositor_blur() && pose.opacity > 0.02 {
+        pose.shape.region_rows(pose.unit, surface_width, |rect| rects.push(rect));
+    }
+    Ok(Region::create_rectangles(&rects))
+}
+
+/// The ring's sectors inside moving glass. They ride along while the picker opens and closes.
+fn draw_ring_in_glass(
+    cr: &Context,
+    geom: &Geometry,
+    pose: &GlassPose,
     view: &View<'_>,
 ) -> Result<(), cairo::Error> {
-    let scale = geom.scale * view.motion.scale() * pose.content_scale;
-    if scale <= 0.0 {
+    if geom.scale <= 0.0 {
         return Ok(());
     }
     let _raster_guard = RasterScaleGuard::new(geom.scale);
+    let outer = ring_radii(view.motion).map_or(OUTER, |(_, outer)| outer);
+    let half = pose.shape.width.min(pose.shape.height) * 0.5;
+    let grown = (half / outer).min(1.06);
+    // Closing glass leaves its content behind instead of squeezing it.
+    let size = if pose.closing { explorer::lerp(grown, 1.0, 0.35) } else { grown };
+    let (cx, cy) = pose.center();
     cr.save()?;
     configure_crisp_context(cr);
-    cr.translate(pose.cx, pose.cy);
-    let extra_scale = ring_radii(view.motion).map_or(1.0, |(_, outer)| outer / OUTER);
-    cr.scale(scale * extra_scale, scale * extra_scale);
-    draw_sectors(cr, view, view.palette, 1.0)?;
+    cr.translate(cx, cy);
+    let scale = geom.scale * size * outer / OUTER;
+    cr.scale(scale, scale);
+    draw_sectors(cr, view, view.palette, 1.0, true)?;
     cr.restore()
 }
 
-/// Draw ring captions (title/query/status) smoothly choreographed with the island morph.
-pub fn draw_ring_captions_for_morph(
+/// A prompt, slider or circle has no place for the ring's items, so they fade while it takes over
+/// and come back when it leaves. A grid or list carries them along itself.
+fn draw_items_beside_panel(
+    cr: &Context,
+    bounds: explorer::Bounds,
+    view: &View<'_>,
+) -> Result<(), cairo::Error> {
+    let layout = view.motion.layout();
+    let alpha = 1.0 - explorer::smoothstep(0.0, 0.4, layout.panel());
+    if alpha <= 0.004 || layout.grid + layout.list > layout.input + layout.circle {
+        return Ok(());
+    }
+    let _raster_guard = RasterScaleGuard::new(bounds.scale());
+    let (cx, cy) = bounds.center();
+    cr.save()?;
+    configure_crisp_context(cr);
+    cr.translate(cx, cy);
+    cr.scale(bounds.scale(), bounds.scale());
+    draw_sectors(cr, view, view.palette, alpha, false)?;
+    cr.restore()
+}
+
+/// The ring's captions while the glass moves. They keep their place and fade.
+fn draw_captions_beside_glass(
     cr: &Context,
     geom: &Geometry,
-    pose: MorphPose,
+    pose: &GlassPose,
     view: &View<'_>,
     blur: &Region,
 ) -> Result<(), cairo::Error> {
-    if pose.caption_alpha <= 0.004 {
+    let panel = view.motion.layout().panel();
+    let alpha = pose.caption_alpha * (1.0 - explorer::smoothstep(0.0, 0.2, panel));
+    if alpha <= 0.004 || geom.scale <= 0.0 {
         return Ok(());
     }
-    let scale = geom.scale * view.motion.scale() * pose.content_scale;
-    if scale <= 0.0 {
-        return Ok(());
-    }
-    // During close, keep fading captions anchored at the ring's resting center with no
-    // compositor blur so the title capsule never rides `pose.cy` above `y = 0` or leaves
-    // negative-Y / trailing blur quads on Wayland.
-    let (cap_cx, cap_cy, capsule_blur) = if pose.closing {
-        (geom.center_x, geom.center_y, None)
-    } else {
-        (pose.cx, pose.cy, (pose.caption_alpha > 0.5).then_some(blur))
-    };
     let _raster_guard = RasterScaleGuard::new(geom.scale);
+    let scale = geom.scale * explorer::lerp(0.94, 1.0, alpha);
     cr.save()?;
     configure_crisp_context(cr);
-    cr.translate(cap_cx, cap_cy);
+    cr.translate(geom.center_x, geom.center_y);
     cr.scale(scale, scale);
-    draw_captions(
-        cr,
-        cap_cx,
-        cap_cy,
-        scale,
-        view,
-        capsule_blur,
-        pose.caption_alpha,
-    )?;
+    // A capsule that fades out gives up its blur first, so no blurred shape stays behind.
+    let blur = (alpha > 0.5).then_some(blur);
+    draw_captions(cr, geom.center_x, geom.center_y, scale, view, blur, alpha)?;
+    cr.restore()
+}
+
+/// Corner radius of the gliding highlight.
+fn wedge_corner(wedge: &WedgePose) -> f64 {
+    15.0 * explorer::smoothstep(0.0, 0.8, wedge.lift)
+}
+
+/// Outline of a sector whose corners round off by `r`.
+fn soft_sector(cr: &Context, start: f64, end: f64, r: f64) {
+    if r < 0.05 {
+        return sector(cr, start, end);
+    }
+    let at = |angle: f64, radius: f64| (radius * angle.cos(), radius * angle.sin());
+    let (outer, inner) = (r / OUTER, r / INNER);
+    let corner = |angle: f64, radius: f64, to: (f64, f64)| {
+        const K: f64 = 0.62;
+        let from = cr.current_point().unwrap_or((0.0, 0.0));
+        let tip = at(angle, radius);
+        let pull = |v: (f64, f64)| (v.0 + (tip.0 - v.0) * K, v.1 + (tip.1 - v.1) * K);
+        let (a, b) = (pull(from), pull(to));
+        cr.curve_to(a.0, a.1, b.0, b.1, to.0, to.1);
+    };
+    let line = |to: (f64, f64)| cr.line_to(to.0, to.1);
+    cr.new_path();
+    cr.arc(0.0, 0.0, OUTER, start + outer, end - outer);
+    corner(end, OUTER, at(end, OUTER - r));
+    line(at(end, INNER + r));
+    corner(end, INNER, at(end - inner, INNER));
+    cr.arc_negative(0.0, 0.0, INNER, end - inner, start + inner);
+    corner(start, INNER, at(start, INNER + r));
+    line(at(start, OUTER - r));
+    corner(start, OUTER, at(start + outer, OUTER));
+    cr.close_path();
+}
+
+/// The highlight on its way between sectors, drawn once where it is instead of per sector. It
+/// lies under the icons and labels and takes its colour from the sectors it covers.
+fn draw_gliding_highlight(
+    cr: &Context,
+    view: &View<'_>,
+    wedge: &WedgePose,
+    alpha: f64,
+) -> Result<(), cairo::Error> {
+    let (mut tint, mut shown, mut covered) = ((0.0, 0.0, 0.0), 0.0, 0.0);
+    for sector in view.motion.sectors() {
+        let Some(face) = sector.slot.faces.last() else {
+            continue;
+        };
+        let turn = TAU * (((wedge.start + wedge.end) - (sector.start + sector.end)) * 0.5 / TAU).round();
+        let overlap = wedge.end.min(sector.end + turn) - wedge.start.max(sector.start + turn);
+        if overlap <= 0.0 {
+            continue;
+        }
+        let (accent, _) = view.item_accent_mixed(&face.item, 1.0, false);
+        tint.0 += accent.0 * overlap;
+        tint.1 += accent.1 * overlap;
+        tint.2 += accent.2 * overlap;
+        // A staged item has its own look instead of the highlight.
+        shown += overlap * (1.0 - sector.slot.active_mark().map_or(0.0, |(_, mark)| mark));
+        covered += overlap;
+    }
+    if covered <= 1e-6 {
+        return Ok(());
+    }
+    let tint = (tint.0 / covered, tint.1 / covered, tint.2 / covered);
+    let alpha = alpha * wedge.alpha * shown / covered;
+    let (start, end) = (wedge.start, wedge.end);
+    let r = wedge_corner(wedge);
+    soft_sector(cr, start, end, r);
+    color(cr, tint, if view.pressed.is_some() { 0.23 } else { 0.13 } * alpha);
+    cr.fill()?;
+    let inset = (0.026 + r / OUTER * 0.95).min((end - start) * 0.25);
+    cr.arc(0.0, 0.0, OUTER - 2.6, start + inset, end - inset);
+    cr.set_line_cap(LineCap::Round);
+    cr.set_line_width(if view.high_contrast { 3.5 } else { 2.6 });
+    color(cr, tint, 0.98 * alpha);
+    cr.stroke()?;
+    cr.new_path();
+    Ok(())
+}
+
+/// A light piece of glass over the gliding highlight. `cr` must already show the ring.
+fn draw_gliding_glass(
+    cr: &Context,
+    geom: &Geometry,
+    view: &View<'_>,
+    wedge: &WedgePose,
+) -> Result<(), cairo::Error> {
+    if view.high_contrast || geom.scale <= 0.0 {
+        return Ok(());
+    }
+    let radii = (INNER + 1.0, OUTER - 0.5);
+    let (cx, cy) = (geom.center_x / geom.scale, geom.center_y / geom.scale);
+    let middle = (wedge.start + wedge.end) * 0.5;
+    let radius = (radii.0 + radii.1) * 0.5;
+    let outline = Outline::RingSector {
+        cx,
+        cy,
+        angles: (wedge.start, wedge.end),
+        radii,
+        corner: wedge_corner(wedge),
+    };
+    let look = Bead {
+        tint: view.palette.accent_action,
+        tint_alpha: 0.0,
+        zoom: 1.05,
+        gloss: SOFT_GLOSS,
+        bevel: 19.0,
+        lift: wedge.lift,
+        opacity: wedge.alpha,
+    };
+    cr.save()?;
+    cr.scale(geom.scale, geom.scale);
+    let centre = (cx + radius * middle.cos(), cy + radius * middle.sin());
+    lens::bead(cr, &outline, centre, look)?;
     cr.restore()
 }
 
@@ -4386,7 +4559,7 @@ pub fn draw_help_overlay(
     view: &View<'_>,
     kb: &KeybindsConfig,
 ) -> Result<Region, cairo::Error> {
-    let base_scale = geom.scale * view.motion.scale().max(0.01);
+    let base_scale = geom.scale;
     let box_w = 468.0;
     let box_h = 592.0;
     let max_scale_x = ((viewport.0 - 24.0) / box_w).max(0.25);
@@ -4516,7 +4689,7 @@ pub fn draw_help_overlay(
     cr.set_line_width(1.0);
     cr.stroke()?;
 
-    let rows: [(&str, &str); 18] = [
+    let rows: [(&str, &str); 19] = [
         ("Next / Previous", &next_prev),
         ("Activate / Secondary", &act_sec),
         ("Open Current Folder", &open_dir),
@@ -4531,6 +4704,7 @@ pub fn draw_help_overlay(
         ("New Folder / File", &file_new_k),
         ("Rename File / App", &rename_k),
         ("Favorite File / App", &fav_k),
+        ("Open Favorite", if kb.number_shortcuts { "Alt+Shift+1–8" } else { "Unbound" }),
         ("Float Window", &float_k),
         ("Clear Search", &clear_q),
         ("Delete Word", "Ctrl+BackSpace"),
@@ -4597,6 +4771,7 @@ pub(super) fn draw_loading_spinner_inline(
     };
     if let Some(pose) = view.motion.loading_pose() {
         let dummy = Geometry {
+            width: 0.0,
             has_bubble: false,
             center_x: 0.0,
             center_y: 0.0,
@@ -4782,11 +4957,9 @@ mod tests {
     #[test]
     fn blur_mask_tracks_the_scaled_glass_and_excludes_the_clear_spaces() {
         let g = Geometry::new(381.0, 384.0, 380.0, 0.0);
-        let mut motion = Motion::default();
-        motion.open();
-        for dt in [0.0, 0.045, 0.4] {
-            motion.advance(dt);
-            let scale = g.scale * motion.scale();
+        let motion = Motion::default();
+        {
+            let scale = g.scale;
             let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, 381, 384).unwrap();
             let palette = Palette::default();
             let view = View {
@@ -4809,6 +4982,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             let region = draw_inner(&Context::new(&image).unwrap(), &g, &view).unwrap();
             let stride = image.stride() as usize;
@@ -4899,6 +5073,7 @@ mod tests {
                     staging_badge: None,
                     progress: None,
                     drives: &[],
+                    favorites: Default::default(),
                 };
                 draw_inner(&cr, &g, &view).unwrap();
             }
@@ -4952,6 +5127,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             draw_inner(&cr, &g, &view).unwrap();
         }
@@ -4969,7 +5145,7 @@ mod tests {
     }
 
     #[test]
-    fn every_visible_sector_and_animated_center_agree() {
+    fn every_visible_sector_agrees_with_its_hit_area() {
         for count in 1..=8 {
             let g = Geometry::new(800.0, 600.0, 450.0, 300.0);
             let mut layout = Motion::default();
@@ -4988,16 +5164,14 @@ mod tests {
                 None,
                 false,
             );
-            for motion in [0.82, 0.93, 1.0] {
-                assert_eq!(g.angle(450.0, 300.0, motion), None);
-                for i in 0..count {
-                    let a = -FRAC_PI_2 + TAU * i as f64 / count as f64;
-                    let x = g.center_x + ITEM_RADIUS * a.cos() * g.scale * motion;
-                    let y = g.center_y + ITEM_RADIUS * a.sin() * g.scale * motion;
-                    assert_eq!(g.angle(x, y, motion).and_then(|a| layout.hit(a)), Some(i));
-                }
+            assert_eq!(g.angle(450.0, 300.0), None);
+            for i in 0..count {
+                let a = -FRAC_PI_2 + TAU * i as f64 / count as f64;
+                let x = g.center_x + ITEM_RADIUS * a.cos() * g.scale;
+                let y = g.center_y + ITEM_RADIUS * a.sin() * g.scale;
+                assert_eq!(g.angle(x, y).and_then(|a| layout.hit(a)), Some(i));
             }
-            assert_eq!(g.angle(450.0 + OUTER + 1.0, 300.0, 1.0), None);
+            assert_eq!(g.angle(450.0 + OUTER + 1.0, 300.0), None);
         }
     }
 
@@ -5042,6 +5216,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             draw_inner(&cr, &g, &view).unwrap();
         }
@@ -5126,6 +5301,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             draw_inner(&cr, &g, &view).unwrap();
         }
@@ -5140,7 +5316,7 @@ mod tests {
                 assert!(g.center_y - TOP * g.scale >= -1e-6);
                 assert!(g.center_x + SIDE * g.scale <= w + 1e-6);
                 assert!(g.center_y + BOTTOM * g.scale <= h + 1e-6);
-                assert_eq!(g.angle(g.center_x, g.center_y, 1.0), None);
+                assert_eq!(g.angle(g.center_x, g.center_y), None);
             }
         }
     }
@@ -5177,6 +5353,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             let region = draw_inner(&Context::new(&image).unwrap(), &g, &view).unwrap();
             assert!(!region.is_empty(), "step {step} should produce blur region");
@@ -5354,7 +5531,6 @@ mod tests {
         ] {
             let mut motion = Motion::default();
             motion.update(items.clone(), Some(0), false);
-            motion.open();
             motion.advance(0.03);
             let geom = Geometry::new(lw, lh, anchor.0, anchor.1);
             let damage = geom.damage_rect(&motion);
@@ -5386,6 +5562,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             draw(&cr, &geom, &view);
             drop(cr);
@@ -5432,6 +5609,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             draw(&cr, &geom, &view);
             drop(cr);
@@ -5604,6 +5782,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             let region = draw_inner(&Context::new(&image).unwrap(), &g, &view).unwrap();
             let mid_r = (inner + outer) * 0.5;
@@ -5756,7 +5935,6 @@ mod tests {
             // 1. 2D opening ring with captions & hover zoom
             let mut m2d = Motion::default();
             m2d.update(sample_items.clone(), Some(1), false);
-            m2d.open();
             m2d.advance(0.05);
             let dmg2d = geom.damage_rect(&m2d);
             let mut surf2d = ImageSurface::create(Format::ARgb32, pw, ph).unwrap();
@@ -5783,6 +5961,7 @@ mod tests {
                     staging_badge: None,
                     progress: None,
                     drives: &[],
+                    favorites: Default::default(),
                 };
                 let _ = draw(&cr, &geom, &view);
             }
@@ -5839,6 +6018,7 @@ mod tests {
                     staging_badge: None,
                     progress: None,
                     drives: &[],
+                    favorites: Default::default(),
                 };
                 let region = draw(&cr, &geom, &view);
                 assert!(!region.is_empty());
@@ -6025,6 +6205,7 @@ mod tests {
                 }),
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             };
             let region = draw(&cr, &geom, &view);
             assert!(!region.is_empty());
@@ -6096,6 +6277,7 @@ mod tests {
                         bubble_rect: None,
                     }),
                     drives: &[],
+                    favorites: Default::default(),
                 };
                 let region = draw(&cr, &geom, &view);
                 assert!(!region.is_empty());
@@ -6158,6 +6340,7 @@ mod tests {
                 staging_badge: None,
                 progress: None,
                 drives: &[],
+                favorites: Default::default(),
             }
         }
 
@@ -6277,9 +6460,7 @@ mod tests {
     }
 
     #[test]
-    fn island_morph_shell_open_and_close_render_within_damage_rect() {
-        use crate::island_morph::{IslandMorphMotion, MorphRect};
-
+    fn glass_opens_and_closes_within_its_damage_rect() {
         let palette = Palette::default();
         let items = vec![
             Item {
@@ -6311,10 +6492,10 @@ mod tests {
             },
         ];
         let mut motion = Motion::default();
-        motion.update(items, Some(0), false);
+        motion.update(items.clone(), Some(0), false);
 
         let g = Geometry::new(900.0, 620.0, 450.0, 212.0);
-        let ring_target = current_ring_target(&g, &motion);
+        let ring_target = ring_target(&g, &motion);
         let island_box = MorphRect {
             cx: 450.0,
             cy: 146.0,
@@ -6350,125 +6531,87 @@ mod tests {
             staging_badge: None,
             progress: None,
             drives: &[],
+            favorites: Default::default(),
         };
 
-        let check_frame = |pose: MorphPose, label: &str| {
-            let mut surf = ImageSurface::create(Format::ARgb32, 900, 620).unwrap();
-            let blur_region = {
-                let cr = Context::new(&surf).unwrap();
-                let region = draw_island_morph_shell(&cr, pose, &view).unwrap();
-                if pose.content_alpha > 0.004 {
-                    cr.save().unwrap();
-                    clip_island_morph_shell(&cr, pose);
-                    cr.push_group();
-                    draw_ring_content_for_morph(&cr, &g, pose, &view).unwrap();
-                    cr.pop_group_to_source().unwrap();
-                    cr.paint_with_alpha(pose.content_alpha).unwrap();
-                    cr.restore().unwrap();
-                }
-                draw_island_morph_rim(&cr, pose, &view).unwrap();
-                draw_ring_captions_for_morph(&cr, &g, pose, &view, &region).unwrap();
-                region
+        let mut picker = Motion::default();
+        picker.update(items, Some(0), false);
+        let check_frame = |motion: &Motion, label: &str| {
+            let Some(pose) = motion.glass_pose() else {
+                return;
             };
-
-            for i in 0..blur_region.num_rectangles() {
-                let r = blur_region.rectangle(i);
+            let view = View { motion, ..view };
+            let damage = {
+                let (glass, ring) = (pose.damage_rect(), g.damage_rect(motion));
+                if pose.caption_alpha > 0.004 {
+                    let x0 = glass.x().min(ring.x());
+                    let y0 = glass.y().min(ring.y());
+                    let x1 = (glass.x() + glass.width()).max(ring.x() + ring.width());
+                    let y1 = (glass.y() + glass.height()).max(ring.y() + ring.height());
+                    RectangleInt::new(x0, y0, x1 - x0, y1 - y0)
+                } else {
+                    glass
+                }
+            };
+            let mut surf = ImageSurface::create(Format::ARgb32, 900, 620).unwrap();
+            let blur = {
+                let cr = Context::new(&surf).unwrap();
+                let none = |_: &Context, _: explorer::Bounds| Ok(Region::create());
+                draw_picker(&cr, &g, &view, 900, Some(damage), None, &none).unwrap()
+            };
+            for i in 0..blur.num_rectangles() {
+                let r = blur.rectangle(i);
                 assert!(
                     r.x() >= 0 && r.y() >= 0 && r.x() + r.width() <= 900 && r.y() + r.height() <= 620,
                     "{label}: blur rect {r:?} escaped surface bounds"
                 );
             }
-
-            let mut dmg = pose.damage_rect();
-            if pose.caption_alpha > 0.004 {
-                let scale = g.scale() * pose.content_scale;
-                let cap = cairo::RectangleInt::new(
-                    (pose.cx - 196.0 * scale).floor() as i32 - 4,
-                    (pose.cy - 228.0 * scale).floor() as i32 - 4,
-                    (392.0 * scale).ceil() as i32 + 8,
-                    (494.0 * scale).ceil() as i32 + 8,
-                );
-                let base = g.damage_rect(&motion);
-                let x0 = dmg.x().min(cap.x()).min(base.x());
-                let y0 = dmg.y().min(cap.y()).min(base.y());
-                let x1 = (dmg.x() + dmg.width())
-                    .max(cap.x() + cap.width())
-                    .max(base.x() + base.width());
-                let y1 = (dmg.y() + dmg.height())
-                    .max(cap.y() + cap.height())
-                    .max(base.y() + base.height());
-                dmg = cairo::RectangleInt::new(x0, y0, x1 - x0, y1 - y0);
-            }
-
             let stride = surf.stride() as usize;
             let data = surf.data().unwrap();
-            for y in 0..620i32 {
-                let row = y as usize * stride;
-                for x in 0..900i32 {
-                    let at = row + x as usize * 4;
-                    let px = u32::from_ne_bytes(data[at..at + 4].try_into().unwrap());
-                    let a = px >> 24;
-                    if a > 0 {
-                        assert!(
-                            x >= dmg.x()
-                                && x < dmg.x() + dmg.width()
-                                && y >= dmg.y()
-                                && y < dmg.y() + dmg.height(),
-                            "{label}: painted pixel ({x}, {y}) alpha={a} escaped damage rect {dmg:?}"
-                        );
-                    }
+            let alpha = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+            for y in 0..620 {
+                for x in 0..900 {
+                    let (px, py) = (x as i32, y as i32);
+                    let inside = px >= damage.x()
+                        && px < damage.x() + damage.width()
+                        && py >= damage.y()
+                        && py < damage.y() + damage.height();
+                    assert!(
+                        inside || alpha(x, y) == 0,
+                        "{label}: painted pixel ({x}, {y}) escaped damage rect {damage:?}"
+                    );
                 }
             }
-
-            let cx = pose.cx.round() as usize;
-            let cy = pose.cy.round() as usize;
-            let center_px = u32::from_ne_bytes(
-                data[cy * stride + cx * 4..cy * stride + cx * 4 + 4]
-                    .try_into()
-                    .unwrap(),
-            );
-            let center_alpha = center_px >> 24;
-            if pose.hole > 2.0 {
-                assert_eq!(
-                    center_alpha, 0,
-                    "{label}: ring center hole ({:.1}px) must stay transparent, got alpha={center_alpha}",
-                    pose.hole
-                );
-            } else if pose.hole < 0.5 {
-                assert!(
-                    center_alpha > 40,
-                    "{label}: closed shell center must be filled glass, got alpha={center_alpha}"
-                );
+            let (cx, cy) = pose.center();
+            let middle = alpha(cx.round() as usize, cy.round() as usize);
+            if pose.shape.hole > 40.0 {
+                assert_eq!(middle, 0, "{label}: the hole must stay clear");
+            } else if pose.shape.hole == 0.0 && pose.opacity > 0.9 {
+                assert!(middle > 40, "{label}: closed glass must be filled");
             }
         };
 
-        let mut morph = IslandMorphMotion::default();
-        morph.start_open(island_box, true);
-        morph.set_open_target(ring_target);
-        check_frame(morph.pose().unwrap(), "open-start");
-        for step in 1..=28 {
-            morph.advance(1.0 / 60.0);
-            if let Some(pose) = morph.pose()
-                && (step == 1 || step == 4 || step == 12 || step == 22)
-            {
-                check_frame(pose, &format!("open-step-{step}"));
+        for island in [Some(island_box), None] {
+            let tag = if island.is_some() { "island" } else { "pointer" };
+            picker.open(island);
+            assert!(picker.guide_glass(ring_target, true));
+            for step in 0..90 {
+                if step % 3 == 0 {
+                    check_frame(&picker, &format!("{tag}-open-{step}"));
+                }
+                picker.advance(1.0 / 60.0);
             }
+            assert!(picker.glass_pose().is_none(), "{tag}: the opened ring draws its own shell");
+            picker.close(ring_target, island.map(|_| pill), true);
+            for step in 0..60 {
+                check_frame(&picker, &format!("{tag}-close-{step}"));
+                if picker.glass_closed() {
+                    break;
+                }
+                picker.advance(1.0 / 60.0);
+            }
+            assert!(picker.glass_closed());
         }
-
-        morph.start_close(ring_target, pill, true);
-        check_frame(morph.pose().unwrap(), "close-start");
-        for step in 1..=24 {
-            morph.advance(1.0 / 60.0);
-            if let Some(pose) = morph.pose()
-                && (step == 3 || step == 10 || morph.is_finished_close())
-            {
-                check_frame(pose, &format!("close-step-{step}"));
-            }
-            if morph.is_finished_close() {
-                break;
-            }
-        }
-        assert!(morph.is_finished_close());
     }
 
     #[test]
@@ -6564,6 +6707,7 @@ mod tests {
             let region = {
                 let cr = Context::new(&surf).unwrap();
                 let view = View {
+                    favorites: Default::default(),
                     motion: &motion,
                     palette: &palette,
                     count: 2,
@@ -6667,7 +6811,7 @@ mod tests {
             let expected = geom
                 .ring_bubble_rect(&motion)
                 .expect("expected ring bubble rect");
-            let scale = geom.scale * motion.scale();
+            let scale = geom.scale;
             let ring_top = geom.center_y - OUTER * scale;
             let title_cy = geom.center_y - (OUTER + 22.0 + PROGRESS_BUBBLE_BAND) * scale;
             assert!(
@@ -6714,6 +6858,7 @@ mod tests {
                         bubble_rect: Some(&slot),
                     }),
                     drives: &[],
+                    favorites: Default::default(),
                 };
                 draw(&cr, &geom, &view)
             };
@@ -6748,7 +6893,6 @@ mod perf_bench {
     use super::*;
     use crate::circle::{CircleConfig, CircleBlock, ButtonStyle};
     use crate::config::{Action, ConfigStore, FilesConfig};
-    use crate::island_morph::{IslandMorphMotion, MorphRect};
     use crate::ring::circle::{CircleViewState, draw_circle};
     use crate::ring::explorer::{Bounds, GridState, INPUT_H, SLIDER_INPUT_H, SliderState, draw as draw_explorer, draw_slider};
     use crate::settings::SliderField;
@@ -6910,6 +7054,225 @@ mod perf_bench {
         cr.set_operator(cairo::Operator::Over);
     }
 
+    const W: f64 = 960.0;
+    const H: f64 = 800.0;
+
+    /// A picker on a surface: the ring of the home menu, or a grid of files.
+    struct Stage {
+        motion: Motion,
+        geom: Geometry,
+        scale: f64,
+        boxed: bool,
+        selected: Option<usize>,
+        surface: ImageSurface,
+    }
+
+    impl Stage {
+        fn new(scale: f64) -> Self {
+            let mut motion = Motion::default();
+            motion.update(sample_items_with_icons(7), None, false);
+            let (w, h) = (W * scale, H * scale);
+            Self {
+                motion,
+                geom: Geometry::new_scaled(w, h, w * 0.5, h * 0.5, scale),
+                scale,
+                boxed: false,
+                selected: None,
+                surface: ImageSurface::create(Format::ARgb32, w as i32, h as i32).unwrap(),
+            }
+        }
+
+        fn bounds(&self, at_rest: bool) -> Option<Bounds> {
+            let (size, anchor) = (
+                (W * self.scale, H * self.scale),
+                (W * self.scale * 0.5, H * self.scale * 0.5),
+            );
+            let shown = if at_rest { self.boxed } else { self.boxed || self.motion.panel_mix() > 0.001 };
+            let make = if at_rest { Bounds::at_rest } else { Bounds::new_scaled_with_options };
+            shown.then(|| make(size, anchor, false, &self.motion, INPUT_H, self.scale, false))
+        }
+
+        fn guide(&mut self) {
+            let target = self
+                .bounds(true)
+                .map_or_else(|| ring_target(&self.geom, &self.motion), |b| b.glass_target());
+            self.motion.guide_glass(target, true);
+        }
+
+        fn set_box(&mut self, boxed: bool) {
+            self.boxed = boxed;
+            self.motion.set_box(boxed);
+            let count = if boxed { 12 } else { 7 };
+            self.motion.update(sample_items_with_icons(count), None, true);
+            self.guide();
+        }
+
+        fn select(&mut self, selected: Option<usize>) {
+            self.selected = selected;
+            self.motion.select(selected);
+        }
+
+        fn draw(&mut self) -> Region {
+            let palette = Palette::default();
+            let cr = Context::new(&self.surface).unwrap();
+            clear_surface(&cr);
+            let count = if self.boxed { 12 } else { 7 };
+            let view = View {
+                motion: &self.motion,
+                palette: &palette,
+                count,
+                pressed: None,
+                title: if self.boxed { "Files" } else { "" },
+                query: "",
+                suggestion: "",
+                status: "",
+                page: None,
+                high_contrast: false,
+                solid: false,
+                translucency: 60,
+                blur: true,
+                blur_available: true,
+                loading_accent: Some(palette.accent_files),
+                focus_item_accent: !self.boxed,
+                staging_badge: None,
+                progress: None,
+                drives: &[],
+                favorites: Default::default(),
+            };
+            let grid = GridState {
+                first: 0,
+                total: count,
+                selected: self.selected,
+                shortcuts: false,
+                dragging_thumb: false,
+            };
+            let bounds = self.bounds(false);
+            let base = bounds.map_or_else(|| self.geom.damage_rect(&self.motion), |b| b.damage_rect());
+            let panel = |cr: &Context, b: Bounds| draw_explorer(cr, b, &view, &grid);
+            draw_picker(
+                &cr,
+                &self.geom,
+                &view,
+                self.surface.width(),
+                Some(base),
+                bounds,
+                &panel,
+            )
+            .unwrap()
+        }
+
+        /// Run until everything rests, handing out every frame and its drawing time.
+        fn run(&mut self, what: &str, mut each: impl FnMut(&str, &mut Self, &Region, f64)) {
+            for frame in 0..500 {
+                let moving = self.motion.advance(1.0 / 144.0);
+                if !self.motion.glass_closed() {
+                    self.guide();
+                }
+                let started = Instant::now();
+                let region = self.draw();
+                each(what, self, &region, started.elapsed().as_secs_f64() * 1000.0);
+                if !moving {
+                    return;
+                }
+                assert!(frame < 499, "{what} never came to rest");
+            }
+        }
+    }
+
+    /// Open, sweep the highlight around, change to a grid and back, close.
+    fn lens_frames(scale: f64, mut each: impl FnMut(&str, &mut Stage, &Region, f64)) {
+        let mut stage = Stage::new(scale);
+        stage.motion.open(None);
+        stage.guide();
+        stage.run("open", &mut each);
+        for sector in [1, 2, 4, 0] {
+            stage.select(Some(sector));
+            stage.run("hover", &mut each);
+        }
+        stage.set_box(true);
+        stage.run("ring to grid", &mut each);
+        stage.set_box(false);
+        stage.run("grid to ring", &mut each);
+        let target = ring_target(&stage.geom, &stage.motion);
+        stage.motion.close(target, None, true);
+        stage.run("close", &mut each);
+        assert!(stage.motion.glass_closed());
+    }
+
+    #[test]
+    fn moving_glass_hands_over_to_the_resting_picker_without_a_visible_step() {
+        for scale in [1.0, 1.2] {
+            let mut previous: Option<(bool, Vec<u8>)> = None;
+            let mut handovers = 0;
+            lens_frames(scale, |what, stage, _, _| {
+                let moves = stage.motion.glass_pose().is_some() || stage.motion.wedge().is_some();
+                let pixels = stage.surface.data().unwrap().to_vec();
+                if let Some((moved, before)) = &previous
+                    && *moved
+                    && !moves
+                {
+                    let step = before.iter().zip(&pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                    assert!(step <= 40, "{what} at {scale}x jumps by {step} when it comes to rest");
+                    handovers += 1;
+                }
+                previous = Some((moves, pixels));
+            });
+            assert!(handovers >= 6, "{handovers}");
+        }
+    }
+
+    #[test]
+    fn blur_follows_the_moving_glass() {
+        let mut checked = 0;
+        lens_frames(1.2, |what, stage, region, _| {
+            let Some(pose) = stage.motion.glass_pose().filter(|pose| pose.opacity > 0.999) else {
+                return;
+            };
+            checked += 1;
+            // Captions blur their own capsules, so look only at the glass on its own.
+            if checked % 4 != 0 || pose.caption_alpha * (1.0 - stage.motion.panel_mix()) > 0.004 {
+                return;
+            }
+            let stride = stage.surface.stride() as usize;
+            let data = stage.surface.data().unwrap();
+            let (cx, cy) = pose.center();
+            let half = (pose.shape.width * pose.unit * 0.5, pose.shape.height * pose.unit * 0.5);
+            for y in ((cy - half.1) as i32..(cy + half.1) as i32).step_by(3) {
+                for x in ((cx - half.0) as i32..(cx + half.0) as i32).step_by(3) {
+                    let alpha = data[y as usize * stride + x as usize * 4 + 3];
+                    let blurred = region.contains_point(x, y);
+                    // The lit hairline alone can reach this far on the pixel just past the outline.
+                    assert!(alpha < 205 || blurred, "{what}: glass at {x},{y} has no blur");
+                    assert!(alpha > 60 || !blurred, "{what}: blur at {x},{y} has no glass");
+                }
+            }
+        });
+        assert!(checked > 100);
+    }
+
+    #[test]
+    #[ignore]
+    fn lens_frame_times() {
+        for scale in [1.0, 1.2, 2.0] {
+            let mut times: Vec<(String, f64)> = Vec::new();
+            for _ in 0..3 {
+                lens_frames(scale, |what, _, _, ms| times.push((what.to_owned(), ms)));
+            }
+            for what in ["open", "hover", "ring to grid", "grid to ring", "close"] {
+                let mut of: Vec<f64> = times.iter().filter(|(w, _)| w == what).map(|t| t.1).collect();
+                of.sort_by(f64::total_cmp);
+                let mean = of.iter().sum::<f64>() / of.len() as f64;
+                let at = |share: f64| of[((of.len() - 1) as f64 * share) as usize];
+                println!(
+                    "scale {scale} {what}: mean {mean:.2} ms, 99% under {:.2} ms, worst {:.2} ms over {} frames",
+                    at(0.99),
+                    at(1.0),
+                    of.len()
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn perf_bench_suite() {
@@ -6917,23 +7280,21 @@ mod perf_bench {
         let mut results = Vec::new();
         let mut diffs = Vec::new();
 
-        for (scale_tag, ui_scale) in [("1x", 1.0_f64), ("2x", 2.0_f64)] {
+        for (scale_tag, ui_scale) in [("1x", 1.0_f64), ("1.2x", 1.2_f64), ("2x", 2.0_f64)] {
             let surf = ImageSurface::create(Format::ARgb32, 1920, 1080).unwrap();
             let mut gsurf = ImageSurface::create(Format::ARgb32, 1920, 1080).unwrap();
             let geom = Geometry::new_scaled(1920.0, 1080.0, 960.0, 540.0, ui_scale);
 
-            // 1. ring_opening_spring (opening 0.91 -> 1.0)
+            // 1. ring_opening_spring
             {
                 let items = sample_items_with_icons(8);
                 let mut gmotion = Motion::default();
                 gmotion.update(items.clone(), Some(0), true);
-                gmotion.open();
                 gmotion.advance(0.04);
                 let name = format!("ring_opening_spring_{scale_tag}");
                 results.push(run_bench(&name, 10, 180, |i| {
                     let mut m = Motion::default();
                     m.update(items.clone(), Some(0), true);
-                    m.open();
                     m.advance(0.01 + (i % 10) as f64 * 0.008);
                     let cr = Context::new(&surf).unwrap();
                     clear_surface(&cr);
@@ -6957,6 +7318,7 @@ mod perf_bench {
                         staging_badge: None,
                         progress: None,
                         drives: &[],
+                        favorites: Default::default(),
                     };
                     let reg = draw(&cr, &geom, &view);
                     black_box(reg.num_rectangles());
@@ -6984,6 +7346,7 @@ mod perf_bench {
                         staging_badge: None,
                         progress: None,
                         drives: &[],
+                        favorites: Default::default(),
                     };
                     let _ = draw(&cr, &geom, &view);
                 }
@@ -7022,6 +7385,7 @@ mod perf_bench {
                         staging_badge: None,
                         progress: None,
                         drives: &[],
+                        favorites: Default::default(),
                     };
                     let reg = draw(&cr, &geom, &view);
                     black_box(reg.num_rectangles());
@@ -7051,6 +7415,7 @@ mod perf_bench {
                         staging_badge: None,
                         progress: None,
                         drives: &[],
+                        favorites: Default::default(),
                     };
                     let _ = draw(&cr, &geom, &view);
                 }
@@ -7095,6 +7460,7 @@ mod perf_bench {
                     let cr = Context::new(&surf).unwrap();
                     clear_surface(&cr);
                     let view = View {
+                        favorites: Default::default(),
                         motion: &motion,
                         palette: &palette,
                         count: 12,
@@ -7126,6 +7492,7 @@ mod perf_bench {
                     let cr = Context::new(&gsurf).unwrap();
                     clear_surface(&cr);
                     let view = View {
+                        favorites: Default::default(),
                         motion: &gm,
                         palette: &palette,
                         count: 12,
@@ -7147,109 +7514,6 @@ mod perf_bench {
                         drives: &drives,
                     };
                     let _ = draw_explorer(&cr, bounds, &view, &grid).unwrap();
-                }
-                golden(&name, &mut gsurf, &mut diffs);
-            }
-
-            // 4. island_morph_sweep
-            {
-                let items = sample_items_with_icons(6);
-                let mut motion = Motion::default();
-                motion.update(items, Some(0), false);
-                let g = Geometry::new_scaled(1920.0, 1080.0, 960.0, 260.0, ui_scale);
-                let ring_target = current_ring_target(&g, &motion);
-                let island_box = MorphRect {
-                    cx: 960.0,
-                    cy: 160.0,
-                    width: 372.0,
-                    height: 268.0,
-                    radius: 24.0,
-                };
-                let name = format!("island_morph_sweep_{scale_tag}");
-                results.push(run_bench(&name, 10, 180, |i| {
-                    let mut morph = IslandMorphMotion::default();
-                    morph.start_open(island_box, true);
-                    morph.set_open_target(ring_target);
-                    morph.advance(0.03 + (i % 15) as f64 * 0.01);
-                    let pose = morph.pose().unwrap();
-                    let cr = Context::new(&surf).unwrap();
-                    clear_surface(&cr);
-                    let view = View {
-                        motion: &motion,
-                        palette: &palette,
-                        count: 6,
-                        pressed: None,
-                        title: "Wi-Fi",
-                        query: "",
-                        suggestion: "",
-                        status: "Connected",
-                        page: None,
-                        high_contrast: false,
-                        solid: false,
-                        translucency: 70,
-                        blur: true,
-                        blur_available: true,
-                        loading_accent: Some(palette.accent_wifi),
-                        focus_item_accent: false,
-                        staging_badge: None,
-                        progress: None,
-                        drives: &[],
-                    };
-                    let region = draw_island_morph_shell(&cr, pose, &view).unwrap();
-                    if pose.content_alpha > 0.004 {
-                        cr.save().unwrap();
-                        clip_island_morph_shell(&cr, pose);
-                        cr.push_group();
-                        draw_ring_content_for_morph(&cr, &g, pose, &view).unwrap();
-                        cr.pop_group_to_source().unwrap();
-                        cr.paint_with_alpha(pose.content_alpha).unwrap();
-                        cr.restore().unwrap();
-                    }
-                    draw_island_morph_rim(&cr, pose, &view).unwrap();
-                    draw_ring_captions_for_morph(&cr, &g, pose, &view, &region).unwrap();
-                    black_box(region.num_rectangles());
-                }));
-                let mut morph = IslandMorphMotion::default();
-                morph.start_open(island_box, true);
-                morph.set_open_target(ring_target);
-                morph.advance(0.09);
-                let pose = morph.pose().unwrap();
-                {
-                    let cr = Context::new(&gsurf).unwrap();
-                    clear_surface(&cr);
-                    let view = View {
-                        motion: &motion,
-                        palette: &palette,
-                        count: 6,
-                        pressed: None,
-                        title: "Wi-Fi",
-                        query: "",
-                        suggestion: "",
-                        status: "Connected",
-                        page: None,
-                        high_contrast: false,
-                        solid: false,
-                        translucency: 70,
-                        blur: true,
-                        blur_available: true,
-                        loading_accent: Some(palette.accent_wifi),
-                        focus_item_accent: false,
-                        staging_badge: None,
-                        progress: None,
-                        drives: &[],
-                    };
-                    let region = draw_island_morph_shell(&cr, pose, &view).unwrap();
-                    if pose.content_alpha > 0.004 {
-                        cr.save().unwrap();
-                        clip_island_morph_shell(&cr, pose);
-                        cr.push_group();
-                        draw_ring_content_for_morph(&cr, &g, pose, &view).unwrap();
-                        cr.pop_group_to_source().unwrap();
-                        cr.paint_with_alpha(pose.content_alpha).unwrap();
-                        cr.restore().unwrap();
-                    }
-                    draw_island_morph_rim(&cr, pose, &view).unwrap();
-                    draw_ring_captions_for_morph(&cr, &g, pose, &view, &region).unwrap();
                 }
                 golden(&name, &mut gsurf, &mut diffs);
             }
@@ -7305,6 +7569,7 @@ mod perf_bench {
                     staging_badge: None,
                     progress: None,
                     drives: &[],
+                    favorites: Default::default(),
                 };
                 let name = format!("circle_view_scrollable_card_{scale_tag}");
                 results.push(run_bench(&name, 10, 180, |i| {
@@ -7354,6 +7619,7 @@ mod perf_bench {
                         staging_badge: None,
                         progress: None,
                         drives: &[],
+                        favorites: Default::default(),
                     };
                     let reg = draw(&cr, &geom, &view);
                     black_box(reg.num_rectangles());
@@ -7385,6 +7651,7 @@ mod perf_bench {
                         staging_badge: None,
                         progress: None,
                         drives: &[],
+                        favorites: Default::default(),
                     };
                     let _ = draw(&cr, &geom, &view);
                 }
@@ -7424,6 +7691,7 @@ mod perf_bench {
                         staging_badge: None,
                         progress: None,
                         drives: &[],
+                        favorites: Default::default(),
                     };
                     let reg = draw_slider(&cr, bounds, &view, &slider).unwrap();
                     black_box(reg.num_rectangles());
@@ -7452,6 +7720,7 @@ mod perf_bench {
                         staging_badge: None,
                         progress: None,
                         drives: &[],
+                        favorites: Default::default(),
                     };
                     let _ = draw_slider(&cr, bounds, &view, &slider).unwrap();
                 }

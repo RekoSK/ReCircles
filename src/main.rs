@@ -11,6 +11,7 @@ mod file_op_protocol;
 mod file_op_worker;
 mod file_ops;
 mod files;
+mod glass;
 mod history;
 mod island_morph;
 mod menu;

@@ -10,7 +10,8 @@ use crate::{
     file_ops::{self, ConflictPolicy, DeleteKind, TransferKind},
     files,
     history::History,
-    island_morph::{IslandMorphChannel, IslandMorphConfig, MorphRect, MorphTarget},
+    glass::GlassTarget,
+    island_morph::{IslandMorphChannel, IslandMorphConfig, MorphRect},
     menu::{
         self, FilePromptAction, FilePromptItem, Menu, Mode, NotificationPromptAction,
         NotificationPromptItem, Target,
@@ -69,6 +70,27 @@ fn build_drive_chips(
             mounted: d.is_mounted(),
             hovered: hovered == Some(i),
             pressed: pressed.is_some_and(|(idx, _)| idx == i),
+        })
+        .collect()
+}
+
+fn build_favorite_chips<'a>(
+    favorites: &'a [files::FileEntry],
+    labels: &'a [String],
+    query: &str,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+) -> Vec<ring::FavoriteChip<'a>> {
+    favorites
+        .iter()
+        .zip(labels)
+        .enumerate()
+        .map(|(i, (entry, label))| ring::FavoriteChip {
+            label,
+            icon: Target::File(entry.clone()).icon(),
+            active: entry.is_dir && files::query_shows_folder(query, &entry.path),
+            hovered: hovered == Some(i),
+            pressed: pressed == Some(i),
         })
         .collect()
 }
@@ -336,7 +358,6 @@ pub fn run(
             animate_override: morph_cfg.animate,
             channel: RefCell::new(channel),
             hide_scheduled: Cell::new(false),
-            closing_started: Cell::new(false),
             pending_close_pill: Cell::new(None),
             handoff_clear_exit: Cell::new(false),
             exit_scheduled: Cell::new(false),
@@ -1753,7 +1774,6 @@ struct IslandMorphSession {
     animate_override: bool,
     channel: RefCell<IslandMorphChannel>,
     hide_scheduled: Cell<bool>,
-    closing_started: Cell<bool>,
     pending_close_pill: Cell<Option<MorphRect>>,
     handoff_clear_exit: Cell<bool>,
     exit_scheduled: Cell<bool>,
@@ -1761,6 +1781,8 @@ struct IslandMorphSession {
 
 struct Picker {
     pick_files: bool,
+    /// The picker is on its way out and no longer takes input.
+    closing: Cell<bool>,
     window: RefCell<gtk::Window>,
     overlay: gtk::Overlay,
     monitor: gdk::Monitor,
@@ -1836,6 +1858,12 @@ struct Picker {
     drives: RefCell<Vec<DriveEntry>>,
     drives_gen: Cell<u64>,
     hovered_drive: Cell<Option<usize>>,
+    /// Favorites that exist, and the saved paths they were read from.
+    favorites: RefCell<Vec<files::FileEntry>>,
+    favorites_source: RefCell<Vec<String>>,
+    favorites_gen: Cell<u64>,
+    hovered_favorite: Cell<Option<usize>>,
+    pressed_favorite: Cell<Option<usize>>,
     pressed_drive: Cell<Option<(usize, u32)>>,
     volume_monitor: RefCell<Option<gio::VolumeMonitor>>,
     file_selection: RefCell<FileSelection>,
@@ -2013,6 +2041,7 @@ impl Picker {
         let menu = Menu::home_with(home_targets, config.appearance.overflow_layout);
         let standalone = start.is_some();
         let picker = Rc::new(Self {
+            closing: Cell::new(false),
             window: RefCell::new(window),
             overlay,
             monitor: monitor.clone(),
@@ -2088,6 +2117,11 @@ impl Picker {
             drives: RefCell::new(Vec::new()),
             drives_gen: Cell::new(0),
             hovered_drive: Cell::new(None),
+            favorites: RefCell::new(Vec::new()),
+            favorites_source: RefCell::new(Vec::new()),
+            favorites_gen: Cell::new(0),
+            hovered_favorite: Cell::new(None),
+            pressed_favorite: Cell::new(None),
             pressed_drive: Cell::new(None),
             volume_monitor: RefCell::new(None),
             pick_files,
@@ -2146,17 +2180,26 @@ impl Picker {
                 (f64::from(w), f64::from(h))
             } else {
                 (
-                    ring::explorer::WINDOW_DEFAULT_W,
+                    self.window_default_w(menu),
                     ring::explorer::WINDOW_DEFAULT_H,
                 )
             };
             let (cols, rows) = ring::explorer::windowed_grid_dimensions_with_bubble(
                 size,
                 1.0,
-                self.shows_launcher_bubble(),
+                ring::Room {
+                    bubble: self.shows_launcher_bubble(),
+                    favorites: self.shows_favorites_with_menu(menu),
+                },
             );
             menu.set_grid_dimensions(cols, rows);
         }
+    }
+
+    /// A new floating window is as wide as the grid and its favorites.
+    fn window_default_w(&self, menu: &Menu) -> f64 {
+        ring::explorer::WINDOW_DEFAULT_W
+            + if self.shows_favorites_with_menu(menu) { ring::explorer::SIDEBAR } else { 0.0 }
     }
 
     fn sync_windowed_grid_dimensions(&self) {
@@ -2203,6 +2246,8 @@ impl Picker {
         self.hover_position.set(None);
         self.hovered_drive.set(None);
         self.pressed_drive.set(None);
+        self.hovered_favorite.set(None);
+        self.pressed_favorite.set(None);
         self.thumb_grab.set(None);
         self.color_drag.set(None);
         self.pending_file_drag.replace(None);
@@ -2324,10 +2369,8 @@ impl Picker {
         });
     }
 
-    fn is_closing_to_island(&self) -> bool {
-        self.island_morph
-            .as_ref()
-            .is_some_and(|m| m.closing_started.get())
+    fn is_closing(&self) -> bool {
+        self.closing.get()
     }
 
     fn has_active_island_morph_session(&self) -> bool {
@@ -2348,19 +2391,30 @@ impl Picker {
         }
     }
 
-    fn current_morph_target(&self) -> Option<MorphTarget> {
+    /// Where the glass will be once the current layout has come to rest.
+    fn resting_glass(&self) -> Option<GlassTarget> {
         let size = self.viewport_size();
-        if let Some(bounds) = self.box_bounds_for_size(size) {
-            Some(bounds.morph_target())
-        } else {
-            let (x, y) = if self.windowed.get() {
-                (size.0 * 0.5, size.1 * 0.5)
-            } else {
-                self.anchor.get()?
-            };
-            let g = Geometry::new_scaled(size.0, size.1, x, y, self.active_ui_scale());
-            Some(ring::current_ring_target(&g, &self.motion.borrow()))
+        if self.motion.borrow().resting_layout().panel() > 0.5
+            && let Some(bounds) = self.box_bounds_for_size(size, true)
+        {
+            return Some(bounds.glass_target());
         }
+        let geometry = self.geometry_for_size(size)?;
+        Some(ring::ring_target(&geometry, &self.motion.borrow()))
+    }
+
+    /// Point the glass at the current layout. Returns whether it moves.
+    fn guide_glass(&self) -> bool {
+        if self.windowed.get() {
+            self.motion.borrow_mut().finish_glass();
+            return false;
+        }
+        let Some(target) = self.resting_glass() else {
+            return false;
+        };
+        // The loading ring moves by itself. The glass only keeps its place until it is flat again.
+        let animate = self.animate.get() && self.motion.borrow().loading_pose().is_none();
+        self.motion.borrow_mut().guide_glass(target, animate)
     }
 
     fn release_overlay_input_grab(&self) {
@@ -2433,7 +2487,7 @@ impl Picker {
         }
     }
 
-    fn finish_island_morph_close(self: &Rc<Self>) {
+    fn finish_close(self: &Rc<Self>) {
         if let Some(morph) = self.island_morph.as_ref() {
             morph.channel.borrow_mut().notify_reveal_and_wait();
             if self.current_window().is_mapped()
@@ -2464,21 +2518,16 @@ impl Picker {
             self.close_after_foreground_task.set(true);
             return;
         }
-        if self.windowed.get() || self.island_morph.is_none() {
+        if self.windowed.get() {
             self.clear_active_password_prompt();
             gtk::main_quit();
             return;
         }
-        let Some(morph) = self.island_morph.as_ref() else {
-            self.clear_active_password_prompt();
-            gtk::main_quit();
-            return;
-        };
-        if morph.closing_started.replace(true) {
+        if self.closing.replace(true) {
             return;
         }
 
-        // Release focus & pointer immediately so the desktop responds at 0ms while morphing back.
+        // Release focus & pointer immediately so the desktop responds at 0ms while closing.
         self.release_overlay_input_grab();
         self.hover_position.set(None);
         self.thumb_grab.set(None);
@@ -2501,45 +2550,53 @@ impl Picker {
         }
 
         let mon_rect = self.monitor.geometry();
-        let pill_local = morph
-            .channel
-            .borrow_mut()
-            .request_closing()
-            .map(|g| g.to_local(mon_rect.x(), mon_rect.y()))
-            .unwrap_or_else(|| morph.return_pill_local.get());
-        morph.return_pill_local.set(pill_local);
+        let pill = self.island_morph.as_ref().map(|morph| {
+            let pill = morph
+                .channel
+                .borrow_mut()
+                .request_closing()
+                .map(|g| g.to_local(mon_rect.x(), mon_rect.y()))
+                .unwrap_or_else(|| morph.return_pill_local.get());
+            morph.return_pill_local.set(pill);
+            pill
+        });
 
+        let spinning = self.motion.borrow().loading_pose().is_some();
         let animate = self.animate.get()
-            && morph.animate_override
-            && !self.drag_overlay_hidden.get();
-        if !animate {
-            self.finish_island_morph_close();
+            && self.island_morph.as_ref().is_none_or(|m| m.animate_override)
+            && !self.drag_overlay_hidden.get()
+            && self.current_window().is_mapped();
+        // Without ReIsland waiting for its glass, the loading ring just leaves.
+        if !animate || (spinning && pill.is_none()) {
+            self.finish_close();
             return;
         }
-
-        if self.motion.borrow().loading_pose().is_some() {
-            morph.pending_close_pill.set(Some(pill_local));
+        if spinning && let Some(morph) = self.island_morph.as_ref() {
+            morph.pending_close_pill.set(pill);
             self.motion.borrow_mut().begin_fast_flatten_for_close(true);
             self.redraw(true);
             return;
         }
+        if !self.close_glass(pill) {
+            self.finish_close();
+        }
+    }
 
-        let live_target = self.current_morph_target().unwrap_or(MorphTarget {
-            rect: morph.from_local,
-            hole: 0.0,
-            prefer_ring_opacity: false,
-        });
-        self.motion
-            .borrow_mut()
-            .start_island_morph_close(live_target, pill_local, true);
+    /// Start the closing motion. Returns whether there is any glass to close.
+    fn close_glass(self: &Rc<Self>, pill: Option<MorphRect>) -> bool {
+        let Some(resting) = self.resting_glass() else {
+            return false;
+        };
+        self.motion.borrow_mut().close(resting, pill, true);
         self.redraw(true);
+        true
     }
 
     fn enter_windowed_mode(self: &Rc<Self>) {
-        if self.windowed.get() || self.is_closing_to_island() {
+        if self.windowed.get() || self.is_closing() {
             return;
         }
-        self.motion.borrow_mut().finish_island_morph_open();
+        self.motion.borrow_mut().finish_glass();
         // Release the single-instance lock so future radial launcher invocations
         // do not close this independent floating window.
         self.instance_guard.borrow_mut().take();
@@ -2550,7 +2607,7 @@ impl Picker {
         self.menu.borrow_mut().pressed = None;
 
         // Floating window view always uses 100% UI scale regardless of overlay scale setting.
-        let win_w = ring::explorer::WINDOW_DEFAULT_W.round() as i32;
+        let win_w = self.window_default_w(&self.menu.borrow()).round() as i32;
         let win_h = ring::explorer::WINDOW_DEFAULT_H.round() as i32;
         let min_w = ring::explorer::WINDOW_MIN_W.round() as i32;
         let min_h = ring::explorer::WINDOW_MIN_H.round() as i32;
@@ -2591,7 +2648,10 @@ impl Picker {
             let (cols, rows) = ring::explorer::windowed_grid_dimensions_with_bubble(
                 (f64::from(win_w), f64::from(win_h)),
                 1.0,
-                self.shows_launcher_bubble(),
+                ring::Room {
+                    bubble: self.shows_launcher_bubble(),
+                    favorites: self.shows_favorites_with_menu(&menu),
+                },
             );
             menu.set_windowed(true);
             menu.set_grid_dimensions(cols, rows);
@@ -2966,13 +3026,9 @@ impl Picker {
     }
 
     fn place(self: &Rc<Self>, position: (f64, f64)) {
-        if let Some(morph) = self.island_morph.as_ref() {
-            let animate = self.animate.get() && morph.animate_override;
-            self.motion
-                .borrow_mut()
-                .start_island_morph_open(morph.from_local, animate);
-        } else if self.animate.get() {
-            self.motion.borrow_mut().open();
+        let island = self.island_morph.as_ref();
+        if self.animate.get() && island.is_none_or(|morph| morph.animate_override) {
+            self.motion.borrow_mut().open(island.map(|morph| morph.from_local));
         }
         self.anchor.set(Some(position));
         if !self.windowed.get() {
@@ -3093,6 +3149,12 @@ impl Picker {
     }
 
     fn refresh(self: &Rc<Self>) {
+        // The favorites take columns from a floating window's grid as they come and go.
+        if self.windowed.get()
+            && let Ok(mut menu) = self.menu.try_borrow_mut()
+        {
+            self.sync_menu_windowed(&mut menu);
+        }
         let has_prompt = self.input_prompt.borrow().is_some();
         let has_slider = self.slider.borrow().is_some();
         let has_input = has_prompt || has_slider;
@@ -3231,6 +3293,8 @@ impl Picker {
             && menu.uses_list()
             && !loading
             && (!menu.entries.is_empty() || !menu.query.is_empty());
+        let favorites_shown =
+            self.shows_favorites_with_menu(&menu) && (windowed || !loading);
         let list_rows = menu.visible().len().max(1);
         let box_active = if windowed {
             !effective_input && !has_circle
@@ -3301,14 +3365,7 @@ impl Picker {
             && self.is_catalog_pending(mode);
         let mut moving = {
             let mut motion = self.motion.borrow_mut();
-            motion.set_island_morph_defer_hole(catalog_pending);
-            if motion.island_morph_opening()
-                && box_active
-                && motion.box_mix() <= 0.05
-                && motion.island_morph_pose().is_some_and(|p| p.hole < 1.0)
-            {
-                motion.snap_box_direct_during_island_morph();
-            }
+            motion.hold_ring_closed(catalog_pending);
             if effective_input {
                 motion.set_input(true);
                 motion.select_input_button(selected_btn);
@@ -3324,8 +3381,10 @@ impl Picker {
                 motion.set_input(false);
                 motion.set_circle(false, circle_diameter);
             }
+            motion.skip_ring_while_opening();
             let animate = self.animate.get();
             let query_moving = motion.set_query_bar(has_query, animate);
+            let favorites_moving = motion.set_favorites(favorites_shown, animate) && animate;
             let progress_moving = match progress_frac {
                 Some(frac) => motion.set_progress(true, frac, animate),
                 None => motion.set_progress(false, None, animate),
@@ -3334,18 +3393,13 @@ impl Picker {
                 | motion.set_empty(empty || loading_2d, loading_2d, animate)
                 | motion.set_staging(staging_animated, animate)
                 | query_moving
+                | favorites_moving
                 | progress_moving
                 | motion.update(items, selected, animate)
-                | motion.island_morph_active()
                 | (slider_animating && animate)
                 | (circle_animating && animate)
         };
-        if self.motion.borrow().island_morph_opening()
-            && let Some(target) = self.current_morph_target()
-        {
-            self.motion.borrow_mut().set_island_morph_open_target(target);
-            moving = true;
-        }
+        moving |= self.guide_glass();
         self.redraw(moving);
     }
 
@@ -3447,27 +3501,13 @@ impl Picker {
         } else {
             self.geometry()?.damage_rect(&self.motion.borrow())
         };
-        let raw = if let Some(morph) = self.motion.borrow().island_morph_pose() {
-            let shell_rect = morph.damage_rect();
-            if morph.caption_alpha > 0.004 {
-                let scale = self.geometry().map_or(1.0, |g| g.scale()) * morph.content_scale;
-                let extra_top = if self.shows_launcher_bubble() {
-                    ring::PROGRESS_BUBBLE_BAND
-                } else {
-                    0.0
-                };
-                let cap_rect = cairo::RectangleInt::new(
-                    (morph.cx - 196.0 * scale).floor() as i32 - 4,
-                    (morph.cy - (228.0 + extra_top) * scale).floor() as i32 - 4,
-                    (392.0 * scale).ceil() as i32 + 8,
-                    ((494.0 + extra_top) * scale).ceil() as i32 + 8,
-                );
-                union_rect(union_rect(shell_rect, cap_rect), base)
-            } else {
-                shell_rect
+        let raw = match self.motion.borrow().glass_pose() {
+            // Captions and the progress bubble lie outside the glass.
+            Some(pose) if !pose.closing || pose.content_alpha > 0.004 || pose.caption_alpha > 0.004 => {
+                union_rect(pose.damage_rect(), base)
             }
-        } else {
-            base
+            Some(pose) => pose.damage_rect(),
+            None => base,
         };
         clamp_rect(
             raw,
@@ -3522,30 +3562,23 @@ impl Picker {
                     let frac = op.progress_display().0;
                     let _ = p.motion.borrow_mut().set_progress(true, frac, p.animate.get());
                 }
-                if p.motion.borrow().island_morph_opening()
-                    && let Some(target) = p.current_morph_target()
-                {
-                    p.motion.borrow_mut().set_island_morph_open_target(target);
-                }
                 let mut moving = p.motion.borrow_mut().advance(dt);
+                moving |= p.guide_glass();
                 if let Some(morph) = p.island_morph.as_ref()
                     && let Some(pill) = morph.pending_close_pill.get()
                     && p.motion.borrow().loading_pose().is_none()
                 {
                     morph.pending_close_pill.set(None);
-                    let live_target = p.current_morph_target().unwrap_or(MorphTarget {
-                        rect: morph.from_local,
-                        hole: 0.0,
-                        prefer_ring_opacity: false,
-                    });
-                    p.motion
-                        .borrow_mut()
-                        .start_island_morph_close(live_target, pill, true);
+                    if !p.close_glass(Some(pill)) {
+                        p.ticking.set(false);
+                        p.finish_close();
+                        return glib::ControlFlow::Break;
+                    }
                     moving = true;
                 }
-                if p.motion.borrow().island_morph_finished_close() {
+                if p.motion.borrow().glass_closed() {
                     p.ticking.set(false);
-                    p.finish_island_morph_close();
+                    p.finish_close();
                     return glib::ControlFlow::Break;
                 }
                 if p.shows_launcher_progress() && p.animate.get() {
@@ -3634,8 +3667,13 @@ impl Picker {
     }
 
     fn geometry(&self) -> Option<Geometry> {
-        let w = self.area.allocated_width() as f64;
-        let h = self.area.allocated_height() as f64;
+        self.geometry_for_size((
+            self.area.allocated_width() as f64,
+            self.area.allocated_height() as f64,
+        ))
+    }
+
+    fn geometry_for_size(&self, (w, h): (f64, f64)) -> Option<Geometry> {
         let (x, y) = if self.windowed.get() {
             (w * 0.5, h * 0.5)
         } else {
@@ -3647,7 +3685,7 @@ impl Picker {
             x,
             y,
             self.active_ui_scale(),
-            self.shows_launcher_bubble(),
+            self.picker_room(),
         ))
     }
 
@@ -3656,10 +3694,15 @@ impl Picker {
             self.area.allocated_width() as f64,
             self.area.allocated_height() as f64,
         );
-        self.box_bounds_for_size(size)
+        self.box_bounds_for_size(size, false)
     }
 
-    fn box_bounds_for_size(&self, size: (f64, f64)) -> Option<ring::explorer::Bounds> {
+    /// Bounds of the panel as it is on screen, or as it will be `at_rest`.
+    fn box_bounds_for_size(
+        &self,
+        size: (f64, f64),
+        at_rest: bool,
+    ) -> Option<ring::explorer::Bounds> {
         let menu = self.menu.borrow();
         let motion = self.motion.borrow();
         let has_bubble = self.shows_launcher_bubble();
@@ -3687,7 +3730,12 @@ impl Picker {
         let has_circle = !has_input && self.circle_view.borrow().is_some();
         let uses_list =
             !has_circle && menu.uses_list() && (!menu.entries.is_empty() || !menu.query.is_empty());
-        if !has_input && !has_circle && !menu.uses_box() && !uses_list && motion.panel_mix() <= 0.001
+        if !at_rest
+            && !has_input
+            && !has_circle
+            && !menu.uses_box()
+            && !uses_list
+            && motion.panel_mix() <= 0.001
         {
             return None;
         }
@@ -3718,19 +3766,24 @@ impl Picker {
         } else {
             ring::explorer::INPUT_H
         };
-        Some(ring::explorer::Bounds::new_scaled_with_options(
+        let bounds = if at_rest {
+            ring::explorer::Bounds::at_rest
+        } else {
+            ring::explorer::Bounds::new_scaled_with_options
+        };
+        Some(bounds(
             size,
             anchor,
             has_query,
             &motion,
             input_h,
             self.ui_scale.get(),
-            has_bubble,
+            self.picker_room(),
         ))
     }
 
     fn pointer_angle(&self, (x, y): (f64, f64)) -> Option<f64> {
-        self.geometry()?.angle(x, y, self.motion.borrow().scale())
+        self.geometry()?.angle(x, y)
     }
 
     fn hit(&self, position: (f64, f64)) -> Option<usize> {
@@ -3781,6 +3834,121 @@ impl Picker {
             && self.input_prompt.borrow().is_none()
             && self.slider.borrow().is_none()
             && self.circle_view.borrow().is_none()
+    }
+
+    /// The ring keeps its place whichever menu is open, so it leaves room for favorites
+    /// whenever there are any.
+    fn picker_room(&self) -> ring::Room {
+        ring::Room {
+            bubble: self.shows_launcher_bubble(),
+            favorites: !self.config.borrow().files.favorites.is_empty(),
+        }
+    }
+
+    fn shows_favorites_with_menu(&self, menu: &Menu) -> bool {
+        menu.mode == Mode::Files
+            && !self.favorites.borrow().is_empty()
+            && !menu.uses_list()
+            && self.file_prompt.borrow().is_none()
+            && self.archive_view.borrow().is_none()
+            && !self.progress_view_active()
+            && self.input_prompt.borrow().is_none()
+            && self.slider.borrow().is_none()
+            && self.circle_view.borrow().is_none()
+    }
+
+    fn favorite_labels(&self) -> Vec<String> {
+        self.favorites.borrow().iter().map(files::FileEntry::label).collect()
+    }
+
+    fn hit_favorite(&self, position: (f64, f64)) -> Option<usize> {
+        if !self.shows_favorites_with_menu(&self.menu.borrow()) {
+            return None;
+        }
+        let motion = self.motion.borrow();
+        if motion.layout().favorites < 0.5 || motion.loading_pose().is_some() {
+            return None;
+        }
+        let favorites = self.favorites.borrow();
+        if let Some(bounds) = self.box_bounds() {
+            return bounds.hit_favorite(position, favorites.len());
+        }
+        let labels = self.favorite_labels();
+        let chips = build_favorite_chips(&favorites, &labels, "", None, None);
+        self.geometry()?.hit_favorite(position, &chips)
+    }
+
+    /// Read the favorites again when they changed, or always with `force`.
+    fn reload_favorites(self: &Rc<Self>, force: bool) {
+        let config = self.config.borrow().files.clone();
+        if !force && *self.favorites_source.borrow() == config.favorites {
+            return;
+        }
+        self.favorites_source.replace(config.favorites.clone());
+        let rev = self.favorites_gen.get().wrapping_add(1);
+        self.favorites_gen.set(rev);
+        let p = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let list = gio::spawn_blocking(move || files::favorites(&config))
+                .await
+                .expect("favorites worker");
+            if p.favorites_gen.get() != rev || *p.favorites.borrow() == list {
+                return;
+            }
+            p.favorites.replace(list);
+            p.hovered_favorite.set(None);
+            p.pressed_favorite.set(None);
+            p.refresh();
+            if p.menu.borrow().mode == Mode::Files
+                && let Some(position) = p.hover_position.get()
+            {
+                p.hover(Some(position));
+            }
+        });
+    }
+
+    fn open_favorite(self: &Rc<Self>, index: usize) {
+        if self.busy_message.borrow().is_some() || self.foreground_loading.get().is_some() {
+            return;
+        }
+        let Some(entry) = self.favorites.borrow().get(index).cloned() else {
+            return;
+        };
+        if entry.is_dir {
+            if let Some(path) = &entry.completion {
+                // The menu may change shape under a resting pointer.
+                self.hovered_favorite.set(None);
+                self.open_folder_path(path);
+            }
+            return;
+        }
+        if self.pick_files {
+            let mut paths = self.file_selection.borrow().paths.clone();
+            if !paths.contains(&entry.path) {
+                paths.push(entry.path);
+            }
+            self.finish_file_choice(&paths);
+            return;
+        }
+        if archive::ArchiveFormat::from_path(&entry.path).is_some() {
+            self.handle_file_extract(entry);
+            return;
+        }
+        self.launch_and_quit(|| {
+            files::open(&entry, false, &mut self.history.borrow_mut()).map_err(|e| e.to_string())
+        });
+    }
+
+    fn open_folder_path(self: &Rc<Self>, path: &str) {
+        if self.input.text().as_str() == path {
+            self.typing_in_search.set(false);
+            self.filter();
+        } else {
+            let current = self.input.text();
+            self.push_back(current.as_str());
+            self.motion.borrow_mut().kick_nav(1.0, self.animate.get());
+            self.set_input(path);
+        }
     }
 
     fn hit_drive(&self, position: (f64, f64)) -> Option<usize> {
@@ -3982,7 +4150,7 @@ impl Picker {
         if let Some(bounds) = self.box_bounds() {
             return !bounds.contains(position);
         }
-        if self.hit_drive(position).is_some() {
+        if self.hit_drive(position).is_some() || self.hit_favorite(position).is_some() {
             return false;
         }
         self.pointer_angle(position).is_none()
@@ -4082,18 +4250,20 @@ impl Picker {
         }
         let drive_hit = position.and_then(|pos| self.hit_drive(pos));
         let prev_drive = self.hovered_drive.replace(drive_hit);
-        let drive_changed = prev_drive != drive_hit;
-        let selected = if drive_hit.is_some() {
+        let favorite_hit = position.and_then(|pos| self.hit_favorite(pos));
+        let prev_favorite = self.hovered_favorite.replace(favorite_hit);
+        let chip_changed = prev_drive != drive_hit || prev_favorite != favorite_hit;
+        let selected = if drive_hit.is_some() || favorite_hit.is_some() {
             None
         } else {
             position.and_then(|pos| self.hit(pos))
         };
         let mut menu = self.menu.borrow_mut();
-        if !drive_changed && menu.selected == selected {
+        if !chip_changed && menu.selected == selected {
             return;
         }
         menu.selected = selected;
-        if (selected.is_some() || drive_hit.is_some())
+        if (selected.is_some() || drive_hit.is_some() || favorite_hit.is_some())
             && matches!(
                 menu.mode,
                 Mode::Files | Mode::Wifi | Mode::Bluetooth | Mode::Notifications | Mode::Settings
@@ -4234,7 +4404,10 @@ impl Picker {
                     let (cols, rows) = ring::explorer::windowed_grid_dimensions_with_bubble(
                         (f64::from(size.0), f64::from(size.1)),
                         1.0,
-                        p.shows_launcher_bubble(),
+                        ring::Room {
+                            bubble: p.shows_launcher_bubble(),
+                            favorites: p.shows_favorites_with_menu(&p.menu.borrow()),
+                        },
                     );
                     let changed = p.menu.borrow_mut().set_grid_dimensions(cols, rows);
                     if changed {
@@ -4393,6 +4566,22 @@ impl Picker {
                     .then(|| p.hovered_drive.get().and_then(|i| drives_borrow.get(i)))
                     .flatten()
                     .map(DriveEntry::detail);
+                let favorites_borrow = p.favorites.borrow();
+                let favorite_labels = p.favorite_labels();
+                let favorites_live = p.shows_favorites_with_menu(&menu);
+                let favorite_chips = build_favorite_chips(
+                    &favorites_borrow,
+                    &favorite_labels,
+                    &menu.query,
+                    p.hovered_favorite.get().filter(|_| favorites_live),
+                    p.pressed_favorite.get().filter(|_| favorites_live),
+                );
+                let hovered_favorite_path = p
+                    .hovered_favorite
+                    .get()
+                    .filter(|_| favorites_live)
+                    .and_then(|i| favorites_borrow.get(i))
+                    .map(|entry| entry.path.to_string_lossy().into_owned());
                 let status_text = if let Some(field) = p.key_capture.get() {
                     format!(
                         "Press a key combination for {}… (Esc to cancel)",
@@ -4410,6 +4599,8 @@ impl Picker {
                     String::new()
                 } else if let Some(detail) = hovered_drive_detail {
                     detail
+                } else if let Some(path) = hovered_favorite_path.filter(|_| menu.message.is_empty()) {
+                    path
                 } else if p.pick_files && menu.message.is_empty() {
                     format!("{} selected · Ctrl+S / right-click to select · Ctrl+A for all · Enter to send", p.file_selection.borrow().paths.len())
                 } else if menu.mode == Mode::Files
@@ -4501,10 +4692,11 @@ impl Picker {
                         },
                     ),
                     drives: &drive_chips,
+                    favorites: ring::Favorites {
+                        chips: &favorite_chips,
+                        room: g.favorite_room(),
+                    },
                 };
-                let morph_pose = (!p.windowed.get())
-                    .then(|| motion_borrow.island_morph_pose())
-                    .flatten();
                 let draw_bounds_content = |cr: &cairo::Context,
                                            bounds: ring::explorer::Bounds|
                  -> Result<cairo::Region, cairo::Error> {
@@ -4635,49 +4827,15 @@ impl Picker {
                         )
                     }
                 };
-                let result = if let Some(morph) = morph_pose {
-                    (|| -> Result<cairo::Region, cairo::Error> {
-                        let region = ring::draw_island_morph_shell(cr, morph, &view)?;
-                        if morph.content_alpha > 0.004 {
-                            cr.save()?;
-                            ring::clip_island_morph_shell(cr, morph);
-                            ring::with_scratch_group(
-                                cr,
-                                morph.cx - morph.width * 0.5 - 2.0,
-                                morph.cy - morph.height * 0.5 - 2.0,
-                                morph.width + 4.0,
-                                morph.height + 4.0,
-                                morph.content_alpha,
-                                |cr| {
-                                    match bounds {
-                                        Some(b) => {
-                                            let (target_cx, target_cy) = b.center();
-                                            cr.translate(morph.cx, morph.cy);
-                                            cr.scale(morph.content_scale, morph.content_scale);
-                                            cr.translate(-target_cx, -target_cy);
-                                            let _ = draw_bounds_content(cr, b.with_shell_handled())?;
-                                        }
-                                        None => {
-                                            ring::draw_ring_content_for_morph(cr, &g, morph, &view)?;
-                                        }
-                                    }
-                                    Ok(())
-                                },
-                            )?;
-                            cr.restore()?;
-                        }
-                        ring::draw_island_morph_rim(cr, morph, &view)?;
-                        if bounds.is_none() {
-                            ring::draw_ring_captions_for_morph(cr, &g, morph, &view, &region)?;
-                        }
-                        Ok(region)
-                    })()
-                } else {
-                    match bounds {
-                        Some(bounds) => draw_bounds_content(cr, bounds),
-                        None => Ok(ring::draw(cr, &g, &view)),
-                    }
-                };
+                let result = ring::draw_picker(
+                    cr,
+                    &g,
+                    &view,
+                    p.area.allocated_width(),
+                    current_rect,
+                    bounds,
+                    &draw_bounds_content,
+                );
                 let region = result.unwrap_or_else(|err| {
                     eprintln!("ReCircles could not draw the picker: {err}");
                     cairo::Region::create()
@@ -4740,7 +4898,7 @@ impl Picker {
         });
         let p = self.clone();
         self.area.connect_motion_notify_event(move |_, event| {
-            if p.is_closing_to_island() || p.progress_view_active() || p.foreground_task_active.get() {
+            if p.is_closing() || p.progress_view_active() || p.foreground_task_active.get() {
                 return glib::Propagation::Stop;
             }
             if p.slider.borrow().as_ref().is_some_and(|s| s.dragging) {
@@ -4836,7 +4994,7 @@ impl Picker {
         });
         let p = self.clone();
         self.area.connect_button_press_event(move |_, event| {
-            if p.is_closing_to_island() || p.foreground_task_active.get() {
+            if p.is_closing() || p.foreground_task_active.get() {
                 return glib::Propagation::Stop;
             }
             p.pending_file_drag.replace(None);
@@ -5060,6 +5218,17 @@ impl Picker {
                     return glib::Propagation::Stop;
                 }
                 p.pressed_drive.set(None);
+                let favorite = p.hit_favorite(event.position()).filter(|_| event.button() == 1);
+                p.pressed_favorite.set(favorite);
+                if favorite.is_some() {
+                    p.hovered_favorite.set(favorite);
+                    let mut m = p.menu.borrow_mut();
+                    m.selected = None;
+                    m.pressed = None;
+                    drop(m);
+                    p.refresh();
+                    return glib::Propagation::Stop;
+                }
                 let hit = p.hit(event.position());
                 if event.button() == 1 && hit.is_none() && p.windowed.get() {
                     p.begin_window_move(event);
@@ -5101,7 +5270,7 @@ impl Picker {
         });
         let p = self.clone();
         self.area.connect_button_release_event(move |_, event| {
-            if p.is_closing_to_island() {
+            if p.is_closing() {
                 return glib::Propagation::Stop;
             }
             if p.foreground_task_active.get() {
@@ -5156,7 +5325,7 @@ impl Picker {
                             p.refresh();
                         }
                     } else if p.dismiss_at(event.position()) {
-                        if p.has_active_island_morph_session() {
+                        if !p.windowed.get() {
                             p.request_close();
                         } else {
                             p.cancel_slider();
@@ -5192,7 +5361,7 @@ impl Picker {
                             p.refresh();
                         }
                     } else if p.dismiss_at(event.position()) {
-                        if p.has_active_island_morph_session() {
+                        if !p.windowed.get() {
                             p.request_close();
                         } else {
                             p.cancel_input_prompt();
@@ -5267,6 +5436,16 @@ impl Picker {
                 }
                 return glib::Propagation::Stop;
             }
+            if event.button() == 1
+                && let Some(index) = p.pressed_favorite.take()
+            {
+                let hit = p.hit_favorite(event.position());
+                p.refresh();
+                if hit == Some(index) {
+                    p.open_favorite(index);
+                }
+                return glib::Propagation::Stop;
+            }
             let hit = p.hit(event.position());
             let pressed = p.menu.borrow_mut().pressed.take();
             if pressed.is_some() {
@@ -5286,7 +5465,7 @@ impl Picker {
         });
         let p = self.clone();
         self.area.connect_scroll_event(move |_, event| {
-            if p.is_closing_to_island() || p.progress_view_active() || p.foreground_task_active.get() {
+            if p.is_closing() || p.progress_view_active() || p.foreground_task_active.get() {
                 return glib::Propagation::Stop;
             }
             if p.slider.borrow().is_some() {
@@ -5658,7 +5837,7 @@ impl Picker {
 
     fn key(self: &Rc<Self>, event: &gdk::EventKey) -> glib::Propagation {
         use gdk::ModifierType as Mod;
-        if self.is_closing_to_island() || self.foreground_task_active.get() {
+        if self.is_closing() || self.foreground_task_active.get() {
             return glib::Propagation::Stop;
         }
         self.hover_position.set(None);
@@ -5807,6 +5986,12 @@ impl Picker {
             let alt = state.contains(Mod::MOD1_MASK);
             let shift = state.contains(Mod::SHIFT_MASK);
             let plain_number = !shift || number_from_keyval(pressed).is_some();
+            if mode == Mode::Files && alt && shift && !ctrl {
+                if self.shows_favorites_with_menu(&self.menu.borrow()) {
+                    self.open_favorite(index);
+                }
+                return glib::Propagation::Stop;
+            }
             if ctrl
                 || alt
                 || (plain_number
@@ -5874,9 +6059,11 @@ impl Picker {
             }
         } else if kb.previous.matches(event) {
             self.hovered_drive.set(None);
+            self.hovered_favorite.set(None);
             self.menu.borrow_mut().step(-1);
         } else if kb.next.matches(event) {
             self.hovered_drive.set(None);
+            self.hovered_favorite.set(None);
             self.menu.borrow_mut().step(1);
         } else if mode == Mode::Files && kb.file_copy_path.matches(event) {
             self.copy_current_folder_path(&query);
@@ -5987,18 +6174,14 @@ impl Picker {
         let reduced = !self.animate.get();
 
         if kb.home.matches(event) {
-            if self.standalone && self.has_active_island_morph_session() {
+            if self.standalone && !self.windowed.get() {
                 self.request_close();
                 return glib::Propagation::Stop;
             }
             self.open_notification.replace(None);
             self.circle_view.replace(None);
             self.circle_level_key.replace(None);
-            if self.standalone {
-                if !self.windowed.get() {
-                    gtk::main_quit();
-                }
-            } else {
+            if !self.standalone {
                 self.enter(Mode::Home);
             }
             return glib::Propagation::Stop;
@@ -6200,15 +6383,11 @@ impl Picker {
         let ctrl_or_alt = state.contains(Mod::CONTROL_MASK) || state.contains(Mod::MOD1_MASK);
 
         if kb.home.matches(event) {
-            if self.standalone && self.has_active_island_morph_session() {
+            if self.standalone && !self.windowed.get() {
                 self.request_close();
             } else {
                 self.cancel_slider();
-                if self.standalone {
-                    if !self.windowed.get() {
-                        gtk::main_quit();
-                    }
-                } else {
+                if !self.standalone {
                     self.enter(Mode::Home);
                 }
             }
@@ -6334,15 +6513,11 @@ impl Picker {
             }
         }
         if kb.home.matches(event) {
-            if self.standalone && self.has_active_island_morph_session() {
+            if self.standalone && !self.windowed.get() {
                 self.request_close();
             } else {
                 self.cancel_input_prompt();
-                if self.standalone {
-                    if !self.windowed.get() {
-                        gtk::main_quit();
-                    }
-                } else {
+                if !self.standalone {
                     self.enter(Mode::Home);
                 }
             }
@@ -7631,6 +7806,8 @@ impl Picker {
         self.file_prompt.replace(None);
         self.hovered_drive.set(None);
         self.pressed_drive.set(None);
+        self.hovered_favorite.set(None);
+        self.pressed_favorite.set(None);
         self.progress_view.set(false);
         self.pending_file_notice.replace(None);
         self.slider.replace(None);
@@ -8316,6 +8493,9 @@ impl Picker {
             self.hovered_drive.set(None);
             self.pressed_drive.set(None);
         }
+        if mode == Mode::Files {
+            self.reload_favorites(query.is_empty());
+        }
         let start_file_worker = mode == Mode::Files
             && !file_prompt_mode
             && !archive_view_mode
@@ -8463,15 +8643,11 @@ impl Picker {
         let kb = self.keybinds.borrow().clone();
 
         if kb.home.matches(event) {
-            if self.standalone && self.has_active_island_morph_session() {
+            if self.standalone && !self.windowed.get() {
                 self.request_close();
             } else {
                 on_home(self);
-                if self.standalone {
-                    if !self.windowed.get() {
-                        gtk::main_quit();
-                    }
-                } else {
+                if !self.standalone {
                     self.enter(Mode::Home);
                 }
             }
@@ -8725,7 +8901,7 @@ impl Picker {
                 if p.op_gen.get() != op_id
                     || menu.mode != Mode::Files
                     || menu.query != query
-                    || p.is_closing_to_island()
+                    || p.is_closing()
                     || p.file_prompt.borrow().is_some()
                     || p.input_prompt.borrow().is_some()
                     || p.progress_view_active()
@@ -9042,8 +9218,14 @@ impl Picker {
         }
         let (target, at_root) = {
             let menu = self.menu.borrow();
+            let favorite = self
+                .hovered_favorite
+                .get()
+                .filter(|_| self.shows_favorites_with_menu(&menu))
+                .and_then(|i| self.favorites.borrow().get(i).cloned())
+                .map(Target::File);
             (
-                menu.selected.and_then(|i| menu.visible().get(i)).cloned(),
+                favorite.or_else(|| menu.selected.and_then(|i| menu.visible().get(i)).cloned()),
                 menu.query.is_empty(),
             )
         };
@@ -9095,6 +9277,7 @@ impl Picker {
                         p.pending_file_notice.replace(Some(notice));
                         p.filter();
                     } else {
+                        p.reload_favorites(false);
                         p.refresh();
                         p.show_notice(notice);
                     }
@@ -10519,15 +10702,7 @@ impl Picker {
             && file.is_dir
         {
             if let Some(path) = &file.completion {
-                if self.input.text().as_str() == path {
-                    self.typing_in_search.set(false);
-                    self.filter();
-                } else {
-                    let current = self.input.text();
-                    self.push_back(current.as_str());
-                    self.motion.borrow_mut().kick_nav(1.0, self.animate.get());
-                    self.set_input(path);
-                }
+                self.open_folder_path(path);
             } else {
                 self.error("This folder's path cannot be entered as text".into());
             }

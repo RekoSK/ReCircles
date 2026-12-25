@@ -4,7 +4,7 @@ ReCircles is a native Rust launcher for Wayland. Run `recircles` to open a trans
 
 ## Install
 
-Download the package for your system from [v2.1.0](https://github.com/RekoSK/ReCircles/releases/tag/v2.1.0). These builds are for x86-64 Linux on Wayland with layer-shell support.
+Download the package for your system from [v2.2.0](https://github.com/RekoSK/ReCircles/releases/tag/v2.2.0). These builds are for x86-64 Linux on Wayland with layer-shell support.
 
 On Debian 13, run `sudo apt install ./linux-amd64.deb`.
 

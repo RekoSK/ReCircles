@@ -1,7 +1,9 @@
 //! Presentation state for the ring. Retarget the values already on screen so
 //! that another keystroke can interrupt a transition at any frame.
-use crate::island_morph::{IslandMorphMotion, MorphPose, MorphRect, MorphTarget};
+use crate::glass::{GlassMotion, GlassPose, GlassTarget};
+use crate::island_morph::MorphRect;
 use crate::ring::{FileMark, Item};
+use reko_lib::lens::{Edges, Lift};
 use reko_lib::motion::{ease, Spring};
 use reko_lib::snake_progress::SnakeMotion;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -487,7 +489,7 @@ impl LoadingSpin {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EmptyRing {
     /// 0.0 = normal ring, 1.0 = smaller empty ring.
     pub mix: f64,
@@ -571,6 +573,11 @@ impl EmptyPulse {
             0.0
         };
         Some(EmptyRing { mix, pulse, wave })
+    }
+
+    /// The ring this one is turning into. A pulse goes on for as long as the ring is empty.
+    fn resting_state(&self) -> Option<EmptyRing> {
+        self.active.then(|| EmptyRing { mix: 1.0, ..self.state().unwrap_or_default() })
     }
 }
 
@@ -775,7 +782,6 @@ pub struct Motion {
     slots: Vec<Slot>,
     seam: f64,
     seam_goal: f64,
-    opening: Spring,
     box_mix: Spring,
     list_mix: Spring,
     input_mix: Spring,
@@ -794,10 +800,99 @@ pub struct Motion {
     snake: SnakeMotion,
     windowed: bool,
     query_bar: Spring,
+    favorites: Spring,
     nav_slide: Spring,
     window_settle: Spring,
-    island_morph: IslandMorphMotion,
+    glass: GlassMotion,
+    wedge: Wedge,
     closing_from_3d: bool,
+}
+
+/// How much of each panel is on screen, and the sizes that depend on its content.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    pub grid: f64,
+    pub list: f64,
+    pub input: f64,
+    pub circle: f64,
+    pub list_rows: f64,
+    pub circle_diameter: f64,
+    /// How far the favorites are shown.
+    pub favorites: f64,
+}
+
+impl Layout {
+    /// How far the ring has given way to a panel.
+    pub fn panel(&self) -> f64 {
+        (self.grid + self.list + self.input + self.circle).clamp(0.0, 1.0)
+    }
+}
+
+/// The ring's highlight. It glides from sector to sector as one piece of glass.
+#[derive(Default)]
+struct Wedge {
+    /// Angles of its two sides while a sector is highlighted.
+    sides: Option<Edges>,
+    alpha: Spring,
+    lift: Lift,
+}
+
+/// The highlight on its way between two sectors.
+#[derive(Clone, Copy, Debug)]
+pub struct WedgePose {
+    pub start: f64,
+    pub end: f64,
+    pub alpha: f64,
+    pub lift: f64,
+}
+
+impl Wedge {
+    fn advance(&mut self, sector: Option<(f64, f64)>, dt: f64) -> bool {
+        match (sector, &mut self.sides) {
+            (Some((start, end)), Some(sides)) if self.alpha.goal > 0.5 || self.alpha.value > 0.05 => {
+                // Travel the short way round.
+                let turn = TAU * ((sides.middle() - (start + end) * 0.5) / TAU).round();
+                sides.aim(start + turn, end + turn);
+            }
+            (Some((start, end)), sides) => {
+                // Grow out of the middle of the sector.
+                let inset = (end - start) * 0.225;
+                let mut grown = Edges::at(start + inset, end - inset);
+                grown.aim(start, end);
+                *sides = Some(grown);
+            }
+            _ => {}
+        }
+        self.alpha.goal = f64::from(sector.is_some());
+        let mut moving = self.alpha.advance_critical(dt, 30.0);
+        if let Some(sides) = &mut self.sides {
+            moving |= sides.advance(dt, 21.0, 13.0, 0.78);
+            moving |= self.lift.advance(dt, sides.speed(), 0.25, 4.5);
+        }
+        if self.alpha.value < 0.004 && sector.is_none() {
+            self.sides = None;
+            self.lift.snap_to_rest();
+        }
+        moving
+    }
+
+    fn settle(&mut self, sector: Option<(f64, f64)>) {
+        self.sides = sector.map(|(start, end)| Edges::at(start, end));
+        self.alpha.snap(f64::from(sector.is_some()));
+        self.lift.snap_to_rest();
+    }
+
+    fn pose(&self) -> Option<WedgePose> {
+        let sides = self.sides.as_ref()?;
+        let (alpha, lift) = (self.alpha.value.clamp(0.0, 1.0), self.lift.get());
+        // Once it has settled, the sector shows its own highlight.
+        (alpha > 0.004 && (lift > 0.0 || alpha < 0.996)).then_some(WedgePose {
+            start: sides.start.value,
+            end: sides.end.value,
+            alpha,
+            lift,
+        })
+    }
 }
 
 impl Default for Motion {
@@ -806,7 +901,6 @@ impl Default for Motion {
             slots: Vec::new(),
             seam: 0.0,
             seam_goal: 0.0,
-            opening: Spring::at(1.0),
             box_mix: Spring::at(0.0),
             list_mix: Spring::at(0.0),
             input_mix: Spring::at(0.0),
@@ -825,32 +919,21 @@ impl Default for Motion {
             snake: SnakeMotion::default(),
             windowed: false,
             query_bar: Spring::at(0.0),
+            favorites: Spring::at(0.0),
             nav_slide: Spring::at(0.0),
             window_settle: Spring::at(1.0),
-            island_morph: IslandMorphMotion::default(),
+            glass: GlassMotion::default(),
+            wedge: Wedge::default(),
             closing_from_3d: false,
         }
     }
 }
 
 impl Motion {
-    pub fn open(&mut self) {
-        self.opening = Spring {
-            value: 0.91,
-            velocity: 0.0,
-            goal: 1.0,
-        };
-    }
-
-    pub fn scale(&self) -> f64 {
-        self.opening.value
-    }
-
     pub fn set_windowed(&mut self, windowed: bool, animate: bool) {
         let was_windowed = self.windowed;
         self.windowed = windowed;
         if windowed && !was_windowed {
-            self.opening = Spring::at(1.0);
             if animate {
                 self.window_settle = Spring {
                     value: 0.955,
@@ -863,7 +946,6 @@ impl Motion {
         }
     }
 
-    #[allow(dead_code)]
     pub fn is_windowed(&self) -> bool {
         self.windowed
     }
@@ -878,6 +960,17 @@ impl Motion {
         let changed = (self.query_bar.goal - goal).abs() > 0.001
             || (self.query_bar.value - goal).abs() > 0.001;
         self.query_bar.goal = goal;
+        changed
+    }
+
+    pub fn set_favorites(&mut self, shown: bool, animate: bool) -> bool {
+        let goal = f64::from(shown);
+        let changed = self.favorites.goal != goal || self.favorites.value != goal;
+        if animate {
+            self.favorites.goal = goal;
+        } else {
+            self.favorites = Spring::at(goal);
+        }
         changed
     }
 
@@ -951,10 +1044,6 @@ impl Motion {
         self.list_mix.value
     }
 
-    pub fn list_rows(&self) -> f64 {
-        self.list_rows.value.clamp(1.0, crate::menu::LIST_ROWS as f64)
-    }
-
     pub fn list_rows_settled(&self) -> bool {
         (self.list_rows.value - self.list_rows.goal).abs() < 0.001
             && self.list_rows.velocity.abs() < 0.01
@@ -1017,11 +1106,29 @@ impl Motion {
         self.circle_mix.value
     }
 
-    pub fn circle_diameter(&self) -> f64 {
-        self.circle_diameter.value.clamp(
-            crate::circle::MIN_CIRCLE_DIAMETER,
-            crate::circle::MAX_CIRCLE_DIAMETER,
-        )
+    /// The layout as it is on screen.
+    pub fn layout(&self) -> Layout {
+        self.layout_of(|spring| spring.value)
+    }
+
+    /// The layout the picker is heading for.
+    pub fn resting_layout(&self) -> Layout {
+        self.layout_of(|spring| spring.goal)
+    }
+
+    fn layout_of(&self, read: impl Fn(&Spring) -> f64) -> Layout {
+        Layout {
+            grid: read(&self.box_mix).clamp(0.0, 1.0),
+            list: read(&self.list_mix).clamp(0.0, 1.0),
+            input: read(&self.input_mix).clamp(0.0, 1.0),
+            circle: read(&self.circle_mix).clamp(0.0, 1.0),
+            list_rows: read(&self.list_rows).clamp(1.0, crate::menu::LIST_ROWS as f64),
+            circle_diameter: read(&self.circle_diameter).clamp(
+                crate::circle::MIN_CIRCLE_DIAMETER,
+                crate::circle::MAX_CIRCLE_DIAMETER,
+            ),
+            favorites: read(&self.favorites).clamp(0.0, 1.0),
+        }
     }
 
     pub fn circle_diameter_settled(&self) -> bool {
@@ -1050,27 +1157,26 @@ impl Motion {
             .map_or(0.0, |s| s.value.clamp(0.0, 1.0))
     }
 
-    pub fn start_island_morph_open(&mut self, from: MorphRect, animate: bool) {
-        self.opening = Spring::at(1.0);
-        self.island_morph.start_open(from, animate);
+    /// Open from ReIsland's shell, or from a drop where the picker appears.
+    pub fn open(&mut self, island: Option<MorphRect>) {
+        self.glass.open(island);
     }
 
-    pub fn set_island_morph_defer_hole(&mut self, defer: bool) {
-        self.island_morph.set_defer_hole_for_catalog(defer);
+    pub fn hold_ring_closed(&mut self, hold: bool) {
+        self.glass.hold_hole(hold);
     }
 
-    pub fn set_island_morph_open_target(&mut self, target: MorphTarget) {
-        self.island_morph.set_open_target(target);
+    /// Tell the glass where the current layout rests. Returns whether it moves.
+    pub fn guide_glass(&mut self, target: GlassTarget, animate: bool) -> bool {
+        self.glass.follow(target, animate);
+        self.glass.is_active()
     }
 
-    pub fn start_island_morph_close(
-        &mut self,
-        from_live: MorphTarget,
-        to_pill: MorphRect,
-        animate: bool,
-    ) {
+    /// Close into ReIsland's pill, or into a drop where the picker is.
+    pub fn close(&mut self, resting: GlassTarget, pill: Option<MorphRect>, animate: bool) {
         self.closing_from_3d = false;
-        self.island_morph.start_close(from_live, to_pill, animate);
+        self.glass.close(resting, pill, animate);
+        self.select(None);
     }
 
     pub fn begin_fast_flatten_for_close(&mut self, animate: bool) -> bool {
@@ -1078,44 +1184,49 @@ impl Motion {
         self.loading.set_active(false, animate, false)
     }
 
-    pub fn finish_island_morph_open(&mut self) {
+    pub fn finish_glass(&mut self) {
         self.closing_from_3d = false;
-        self.island_morph.finish_open_for_3d_handoff();
+        self.glass.finish();
     }
 
-    pub fn island_morph_pose(&self) -> Option<MorphPose> {
-        self.island_morph.pose()
+    /// The glass while it moves. At rest the picker draws its own shell.
+    pub fn glass_pose(&self) -> Option<GlassPose> {
+        self.glass.pose().filter(|_| self.loading.pose().is_none())
     }
 
-    pub fn island_morph_active(&self) -> bool {
-        self.island_morph.is_active()
+    pub fn glass_closed(&self) -> bool {
+        self.glass.is_closed()
     }
 
-    pub fn island_morph_opening(&self) -> bool {
-        self.island_morph.is_opening()
+    /// The highlight while it glides between sectors.
+    pub fn wedge(&self) -> Option<WedgePose> {
+        self.wedge.pose()
     }
 
-    pub fn island_morph_finished_close(&self) -> bool {
-        self.island_morph.is_finished_close()
-    }
-
-    /// When initial async catalog data resolves straight into a Grid Box during early
-    /// ReIsland -> ReCircles open morph (before any ring hole opens), snap `box_mix`
-    /// directly to 1.0 so the rounded rect expands smoothly straight into the Grid Box
-    /// with zero intermediate ring/hole detour.
-    pub fn snap_box_direct_during_island_morph(&mut self) {
-        self.box_mix = Spring::at(1.0);
-        self.list_mix = Spring::at(0.0);
-        self.input_mix = Spring::at(0.0);
-        self.circle_mix = Spring::at(0.0);
-        self.in_box_layout = true;
-        self.last_ring_sectors.clear();
+    /// Open straight into a panel. Until the glass has a hole there is no ring to come from, so
+    /// the layout does not have to pass through it.
+    pub fn skip_ring_while_opening(&mut self) {
+        if !self.glass.is_undecided() || self.resting_layout().panel() < 0.5 {
+            return;
+        }
+        for mix in [
+            &mut self.box_mix,
+            &mut self.list_mix,
+            &mut self.input_mix,
+            &mut self.circle_mix,
+        ] {
+            mix.snap(mix.goal);
+        }
+        if self.box_mix.value > 0.5 {
+            self.in_box_layout = true;
+            self.last_ring_sectors.clear();
+        }
     }
 
     pub fn set_loading(&mut self, loading: bool, animate: bool) -> bool {
         let defer = !self.windowed
             && loading
-            && (self.panel_mix() > 0.003 || !self.island_morph.ready_for_3d_handoff());
+            && (self.panel_mix() > 0.003 || !self.glass.is_ready_for_loading());
         self.loading.set_active(loading, animate, defer)
     }
 
@@ -1129,6 +1240,10 @@ impl Motion {
 
     pub fn empty_ring(&self) -> Option<EmptyRing> {
         self.empty.state()
+    }
+
+    pub fn resting_empty_ring(&self) -> Option<EmptyRing> {
+        self.empty.resting_state()
     }
 
     pub fn set_staging(&mut self, animated: bool, animate: bool) -> bool {
@@ -1500,28 +1615,28 @@ impl Motion {
                 | self.input_mix.advance_critical(dt, 18.0)
                 | self.circle_mix.advance_critical(dt, 18.0)
         };
-        let island_morph_moving = self.island_morph.advance(dt);
-        // Once a collapsing panel (or incoming island morph) reaches the flat ring,
+        let glass_moving = self.glass.advance(dt);
+        // Once a collapsing panel (or opening glass) reaches the flat ring,
         // hand off seamlessly to 3D spin.
         if !self.windowed
             && self.loading.pending
             && self.panel_mix() <= 0.003
-            && self.island_morph.ready_for_3d_handoff()
+            && self.glass.is_ready_for_loading()
         {
             self.box_mix = Spring::at(0.0);
             self.list_mix = Spring::at(0.0);
             self.input_mix = Spring::at(0.0);
             self.circle_mix = Spring::at(0.0);
-            self.island_morph.finish_open_for_3d_handoff();
+            self.glass.finish();
             self.loading.engage();
             loading_moving |= self.loading.advance(dt, false);
         }
-        let mut moving = self.opening.advance_critical(dt, 32.0)
-            | panel_moving
-            | island_morph_moving
+        let mut moving = panel_moving
+            | glass_moving
             | self.circle_diameter.advance_critical(dt, 18.0)
             | self.list_rows.advance_critical(dt, 22.0)
             | self.query_bar.advance_critical(dt, 28.0)
+            | self.favorites.advance_critical(dt, 24.0)
             | self.nav_slide.advance_critical(dt, 30.0)
             | self.window_settle.advance_critical(dt, 26.0)
             | self.input_focus[0].advance_critical(dt, 44.0)
@@ -1531,6 +1646,18 @@ impl Motion {
             | self.empty.advance(dt);
         for slot in &mut self.slots {
             moving |= slot.advance(layout_blend, fade_blend, dt);
+        }
+        let highlighted = self
+            .sectors()
+            .find(|sector| sector.slot.focused())
+            .map(|sector| (sector.start, sector.end))
+            // A single item fills the whole ring, so its highlight has nowhere to go.
+            .filter(|(start, end)| end - start < TAU - 1e-4);
+        if self.panel_mix() <= 0.001 && self.loading.pose().is_none() {
+            moving |= self.wedge.advance(highlighted, dt);
+        } else {
+            // Panels draw their own highlights. Be in place for when the ring returns.
+            self.wedge.settle(highlighted);
         }
         if self.staging_animated {
             if dt > 0.0 {
@@ -1691,9 +1818,7 @@ mod tests {
         motion.update(folders(&["Two", "Three", "Four"]), None, true);
         settle(&mut motion);
         assert_eq!(motion.sectors().count(), 3);
-        motion.open();
         assert!(!motion.update(folders(&["One"]), Some(0), false));
-        assert_eq!(motion.scale(), 1.0);
         assert_eq!(motion.slots[0].focus(), 1.0);
         assert_eq!(motion.slots[0].tilt(), 0.0);
         assert_eq!(motion.hit(PI), Some(0));
@@ -1768,7 +1893,7 @@ mod tests {
         motion.set_list(true, 4);
         assert!(!motion.update(folders(&["1", "2", "3", "4"]), None, false));
         assert_eq!(motion.list_mix(), 1.0);
-        assert_eq!(motion.list_rows(), 4.0);
+        assert_eq!(motion.layout().list_rows, 4.0);
         assert!(motion.list_rows_settled());
 
         // Canceling input and returning to a grid view keeps slots born_in_box intact.
@@ -2140,7 +2265,7 @@ mod tests {
         motion.update(folders(&["A", "B", "C", "D"]), None, false);
         motion.set_circle(true, 420.0);
         assert!(motion.update(vec![], None, true));
-        assert_eq!(motion.circle_diameter(), 420.0);
+        assert_eq!(motion.layout().circle_diameter, 420.0);
         motion.advance(0.04);
         let mid = motion.circle_mix();
         assert!((0.05..0.95).contains(&mid));
@@ -2153,15 +2278,15 @@ mod tests {
         motion.set_circle(true, 460.0);
         assert!(!motion.update(vec![], None, false));
         assert_eq!(motion.circle_mix(), 1.0);
-        assert_eq!(motion.circle_diameter(), 460.0);
+        assert_eq!(motion.layout().circle_diameter, 460.0);
 
         // 2. Smooth circle diameter resize between two circles of different sizes.
         motion.set_circle(true, 344.0);
         motion.advance(0.05);
-        assert!(motion.circle_diameter() > 344.0 && motion.circle_diameter() < 460.0);
+        assert!(motion.layout().circle_diameter > 344.0 && motion.layout().circle_diameter < 460.0);
         assert!(!motion.circle_diameter_settled());
         settle(&mut motion);
-        assert!((motion.circle_diameter() - 344.0).abs() < 0.05);
+        assert!((motion.layout().circle_diameter - 344.0).abs() < 0.05);
         assert!(motion.circle_diameter_settled());
 
         // 3. Grid <-> Circle keeps panel_mix == 1.0 throughout (no hole flash).
@@ -2285,7 +2410,39 @@ mod tests {
     }
 
     #[test]
-    fn island_morph_defers_3d_loading_until_ring_and_fast_flattens_on_close() {
+    fn highlight_glides_the_short_way_and_rests_in_the_sector() {
+        let mut motion = Motion::default();
+        motion.update(folders(&["1", "2", "3", "4", "5", "6"]), Some(0), false);
+        assert!(motion.wedge().is_none(), "a settled sector shows its own highlight");
+        let sector = |motion: &Motion, i: usize| {
+            let sector = motion.sectors().find(|s| s.slot.index == Some(i)).unwrap();
+            (sector.start, sector.end)
+        };
+        let from = sector(&motion, 0);
+        motion.select(Some(5));
+        let mut widest: f64 = 0.0;
+        let mut last = from;
+        while motion.advance(1.0 / 144.0) {
+            if let Some(wedge) = motion.wedge() {
+                widest = widest.max(wedge.end - wedge.start);
+                last = (wedge.start, wedge.end);
+            }
+        }
+        // From the first sector to the last one is a step back, not a trip around the ring.
+        assert!((last.0 - (from.0 - TAU / 6.0)).abs() < 0.02, "{last:?}");
+        assert!(widest > TAU / 6.0 * 1.2 && widest < TAU / 6.0 * 2.2, "{widest}");
+        assert!(motion.wedge().is_none());
+
+        motion.set_box(true);
+        while motion.advance(1.0 / 144.0) {}
+        motion.set_box(false);
+        while motion.advance(1.0 / 144.0) {
+            assert!(motion.wedge().is_none(), "the highlight must not blink when the ring returns");
+        }
+    }
+
+    #[test]
+    fn opening_glass_defers_3d_loading_until_ring_and_fast_flattens_on_close() {
         let island_box = MorphRect {
             cx: 960.0,
             cy: 146.0,
@@ -2293,7 +2450,7 @@ mod tests {
             height: 268.0,
             radius: 24.0,
         };
-        let ring_target = MorphTarget {
+        let ring_target = GlassTarget {
             rect: MorphRect {
                 cx: 960.0,
                 cy: 212.0,
@@ -2302,7 +2459,8 @@ mod tests {
                 radius: 160.0,
             },
             hole: 66.0,
-            prefer_ring_opacity: true,
+            ring: true,
+            unit: 1.0,
         };
         let pill = MorphRect {
             cx: 960.0,
@@ -2313,19 +2471,20 @@ mod tests {
         };
 
         let mut motion = Motion::default();
-        motion.start_island_morph_open(island_box, true);
-        motion.set_island_morph_open_target(ring_target);
+        motion.open(Some(island_box));
+        assert!(motion.guide_glass(ring_target, true));
         assert!(motion.set_loading(true, true));
         // 3D loading must stay deferred while the island shell is still morphing into the flat ring.
         assert!(motion.loading_pose().is_none());
-        assert!(motion.island_morph_pose().is_some());
+        assert!(motion.glass_pose().is_some());
 
         let mut handed_off = false;
         for _ in 0..90 {
             motion.advance(1.0 / 60.0);
+            motion.guide_glass(ring_target, true);
             if motion.loading_pose().is_some() {
                 assert!(
-                    motion.island_morph_pose().is_none(),
+                    motion.glass_pose().is_none(),
                     "island morph must hand off cleanly once 3D loading takes over"
                 );
                 handed_off = true;
@@ -2349,16 +2508,16 @@ mod tests {
             assert!(flatten_frames < 45, "fast flatten for close must complete swiftly");
         }
 
-        motion.start_island_morph_close(ring_target, pill, true);
+        motion.close(ring_target, Some(pill), true);
         let mut close_frames = 0usize;
-        while !motion.island_morph_finished_close() {
+        while !motion.glass_closed() {
             motion.advance(1.0 / 60.0);
             close_frames += 1;
             assert!(close_frames < 90, "close morph must finish cleanly");
         }
-        let pose = motion.island_morph_pose().unwrap();
-        assert!((pose.width - pill.width).abs() < 0.05);
-        assert!((pose.height - pill.height).abs() < 0.05);
-        assert_eq!(pose.hole, 0.0);
+        let pose = motion.glass_pose().unwrap();
+        assert!((pose.shape.width - pill.width).abs() < 0.05);
+        assert!((pose.shape.height - pill.height).abs() < 0.05);
+        assert_eq!(pose.shape.hole, 0.0);
     }
 }
