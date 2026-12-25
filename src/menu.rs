@@ -57,6 +57,18 @@ pub enum FilePromptAction {
     CancelCreate,
     CreateFile,
     CreateFolder,
+    ArchiveTarGz,
+    ArchiveZip,
+    ArchiveSevenZ,
+    CancelArchive,
+    ArchiveNoEncryption,
+    ArchiveEncrypt,
+    CancelArchiveEncryption,
+    ExtractSubfolder,
+    ExtractHere,
+    ExtractSelectedItem,
+    OpenArchive,
+    CancelExtract,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

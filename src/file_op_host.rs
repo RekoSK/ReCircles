@@ -11,6 +11,7 @@ use crate::file_op_protocol::{
 };
 use crate::ring::Rgb;
 use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -182,15 +183,23 @@ pub fn attach_active_operation() -> Option<ActiveFileOp> {
     Some(ActiveFileOp::from_attached(dir, state))
 }
 
-/// Writes `spec.json` and spawns a detached background worker process that survives
-/// launcher exit.
-pub fn spawn_operation(spec: &OpSpec) -> Result<ActiveFileOp, String> {
+/// Writes `spec.json` (never including `secret`) and spawns a detached worker
+/// process, passing `secret` over an anonymous `stdin` pipe that is closed
+/// immediately after delivery.
+pub fn spawn_operation_with_secret(
+    spec: &OpSpec,
+    secret: Option<&str>,
+) -> Result<ActiveFileOp, String> {
     let root =
         ops_root_dir().ok_or_else(|| "Could not determine runtime ops directory".to_owned())?;
-    spawn_operation_in(&root, spec)
+    spawn_operation_in_with_secret(&root, spec, secret)
 }
 
-pub fn spawn_operation_in(root: &Path, spec: &OpSpec) -> Result<ActiveFileOp, String> {
+pub fn spawn_operation_in_with_secret(
+    root: &Path,
+    spec: &OpSpec,
+    secret: Option<&str>,
+) -> Result<ActiveFileOp, String> {
     create_private_dir(root).map_err(|err| format!("Could not create ops directory: {err}"))?;
     let op_dir = root.join(&spec.id);
     create_private_dir(&op_dir)
@@ -225,7 +234,11 @@ pub fn spawn_operation_in(root: &Path, spec: &OpSpec) -> Result<ActiveFileOp, St
     let mut cmd = Command::new(exe);
     cmd.arg(WORKER_ARG)
         .arg(&op_dir)
-        .stdin(Stdio::null())
+        .stdin(if secret.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err))
         .process_group(0);
@@ -237,6 +250,21 @@ pub fn spawn_operation_in(root: &Path, spec: &OpSpec) -> Result<ActiveFileOp, St
             return Err(format!("Could not launch background worker: {err}"));
         }
     };
+
+    if let Some(secret_text) = secret {
+        let write_res = match child.stdin.take() {
+            Some(mut stdin) => stdin
+                .write_all(secret_text.as_bytes())
+                .and_then(|()| stdin.flush()),
+            None => Err(std::io::Error::other("worker stdin pipe unavailable")),
+        };
+        if let Err(err) = write_res {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&op_dir);
+            return Err(format!("Could not deliver archive password to worker: {err}"));
+        }
+    }
 
     let pid = child.id();
     let started_ms = now_unix_ms();

@@ -1,6 +1,6 @@
-# Source for ReCircles v2.0.0
+# Source for ReCircles v2.1.0
 
-Download the [application source](https://github.com/RekoSK/ReCircles/archive/refs/tags/v2.0.0.tar.gz) and extract it. It includes the [lockfile](https://github.com/RekoSK/ReCircles/blob/v2.0.0/Cargo.lock), packaging scripts and notices. The x86-64 Linux packages use `rustc 1.95.0 (59807616e 2026-04-14)` ([Rust library source](https://github.com/rust-lang/rust/tree/59807616e1fa2540724bfbac14d7976d7e4a3860/library)) and [ReLib 1.1.0](https://github.com/RekoSK/ReLib/archive/013d27c603480bdeb32777799187f6114cf909fa.tar.gz).
+Download the [application source](https://github.com/RekoSK/ReCircles/archive/refs/tags/v2.1.0.tar.gz) and extract it. It includes the [lockfile](https://github.com/RekoSK/ReCircles/blob/v2.1.0/Cargo.lock), packaging scripts and notices. The x86-64 Linux packages use `rustc 1.95.0 (59807616e 2026-04-14)` ([Rust library source](https://github.com/rust-lang/rust/tree/59807616e1fa2540724bfbac14d7976d7e4a3860/library)) and [ReLib 1.1.0](https://github.com/RekoSK/ReLib/archive/013d27c603480bdeb32777799187f6114cf909fa.tar.gz).
 
 Install Rust and Cargo, pkg-config, a C compiler and the development files for GTK 3, gtk-layer-shell and Wayland. Run these commands from the extracted directory.
 
@@ -14,28 +14,38 @@ Cargo downloads the exact sources to `registry/src` and `git/checkouts` under `$
 
 ## Build the packages
 
-Run `bash packaging/release.sh` with the release compiler, Bash, GNU tar, gzip, GNU coreutils and dpkg-deb installed. This writes the Debian package, tarball and checksums to `dist/`. The release executables use system libraries. See the [README](https://github.com/RekoSK/ReCircles/blob/v2.0.0/README.md) for runtime dependencies and installation.
+Run `bash packaging/release.sh` with the release compiler, Bash, GNU tar, gzip, GNU coreutils and dpkg-deb installed. This writes the Debian package, tarball and checksums to `dist/`. The release executables use system libraries. See the [README](https://github.com/RekoSK/ReCircles/blob/v2.1.0/README.md) for runtime dependencies and installation.
 
 ## Rust dependency sources
 
 These are the original crate archives for the locked x86-64 Linux build, including build dependencies. Cargo checks them against the SHA-256 values in `Cargo.lock`.
 
+- [aes 0.8.4](https://static.crates.io/crates/aes/aes-0.8.4.crate)
 - [atk 0.18.2](https://static.crates.io/crates/atk/atk-0.18.2.crate)
 - [atk-sys 0.18.2](https://static.crates.io/crates/atk-sys/atk-sys-0.18.2.crate)
 - [autocfg 1.5.1](https://static.crates.io/crates/autocfg/autocfg-1.5.1.crate)
 - [bitflags 2.13.2](https://static.crates.io/crates/bitflags/bitflags-2.13.2.crate)
+- [block-buffer 0.10.4](https://static.crates.io/crates/block-buffer/block-buffer-0.10.4.crate)
+- [block-padding 0.3.3](https://static.crates.io/crates/block-padding/block-padding-0.3.3.crate)
 - [cairo-rs 0.18.5](https://static.crates.io/crates/cairo-rs/cairo-rs-0.18.5.crate)
 - [cairo-sys-rs 0.18.2](https://static.crates.io/crates/cairo-sys-rs/cairo-sys-rs-0.18.2.crate)
+- [cbc 0.1.2](https://static.crates.io/crates/cbc/cbc-0.1.2.crate)
 - [cc 1.11.2](https://static.crates.io/crates/cc/cc-1.11.2.crate)
 - [cfg-expr 0.15.8](https://static.crates.io/crates/cfg-expr/cfg-expr-0.15.8.crate)
 - [cfg-expr 0.20.11](https://static.crates.io/crates/cfg-expr/cfg-expr-0.20.11.crate)
 - [cfg-if 1.0.5](https://static.crates.io/crates/cfg-if/cfg-if-1.0.5.crate)
+- [cipher 0.4.4](https://static.crates.io/crates/cipher/cipher-0.4.4.crate)
+- [cpufeatures 0.2.17](https://static.crates.io/crates/cpufeatures/cpufeatures-0.2.17.crate)
+- [crc32fast 1.5.6](https://static.crates.io/crates/crc32fast/crc32fast-1.5.6.crate)
+- [crypto-common 0.1.7](https://static.crates.io/crates/crypto-common/crypto-common-0.1.7.crate)
+- [digest 0.10.7](https://static.crates.io/crates/digest/digest-0.10.7.crate)
 - [dlib 0.5.3](https://static.crates.io/crates/dlib/dlib-0.5.3.crate)
 - [downcast-rs 1.2.1](https://static.crates.io/crates/downcast-rs/downcast-rs-1.2.1.crate)
 - [equivalent 1.0.3](https://static.crates.io/crates/equivalent/equivalent-1.0.3.crate)
 - [errno 0.3.15](https://static.crates.io/crates/errno/errno-0.3.15.crate)
 - [field-offset 0.3.6](https://static.crates.io/crates/field-offset/field-offset-0.3.6.crate)
 - [find-msvc-tools 0.1.15](https://static.crates.io/crates/find-msvc-tools/find-msvc-tools-0.1.15.crate)
+- [flate2 1.1.11](https://static.crates.io/crates/flate2/flate2-1.1.11.crate)
 - [futures-channel 0.3.34](https://static.crates.io/crates/futures-channel/futures-channel-0.3.34.crate)
 - [futures-core 0.3.34](https://static.crates.io/crates/futures-core/futures-core-0.3.34.crate)
 - [futures-executor 0.3.34](https://static.crates.io/crates/futures-executor/futures-executor-0.3.34.crate)
@@ -47,6 +57,8 @@ These are the original crate archives for the locked x86-64 Linux build, includi
 - [gdk-pixbuf 0.18.5](https://static.crates.io/crates/gdk-pixbuf/gdk-pixbuf-0.18.5.crate)
 - [gdk-pixbuf-sys 0.18.0](https://static.crates.io/crates/gdk-pixbuf-sys/gdk-pixbuf-sys-0.18.0.crate)
 - [gdk-sys 0.18.2](https://static.crates.io/crates/gdk-sys/gdk-sys-0.18.2.crate)
+- [generic-array 0.14.7](https://static.crates.io/crates/generic-array/generic-array-0.14.7.crate)
+- [getrandom 0.4.4](https://static.crates.io/crates/getrandom/getrandom-0.4.4.crate)
 - [gio 0.18.4](https://static.crates.io/crates/gio/gio-0.18.4.crate)
 - [gio-sys 0.18.1](https://static.crates.io/crates/gio-sys/gio-sys-0.18.1.crate)
 - [glib 0.18.5](https://static.crates.io/crates/glib/glib-0.18.5.crate)
@@ -61,12 +73,15 @@ These are the original crate archives for the locked x86-64 Linux build, includi
 - [hashbrown 0.17.1](https://static.crates.io/crates/hashbrown/hashbrown-0.17.1.crate)
 - [heck 0.4.1](https://static.crates.io/crates/heck/heck-0.4.1.crate)
 - [heck 0.5.0](https://static.crates.io/crates/heck/heck-0.5.0.crate)
+- [hmac 0.12.1](https://static.crates.io/crates/hmac/hmac-0.12.1.crate)
 - [indexmap 2.14.2](https://static.crates.io/crates/indexmap/indexmap-2.14.2.crate)
+- [inout 0.1.4](https://static.crates.io/crates/inout/inout-0.1.4.crate)
 - [itoa 1.0.19](https://static.crates.io/crates/itoa/itoa-1.0.19.crate)
 - [libc 0.2.191](https://static.crates.io/crates/libc/libc-0.2.191.crate)
 - [libloading 0.8.9](https://static.crates.io/crates/libloading/libloading-0.8.9.crate)
 - [linux-raw-sys 0.12.1](https://static.crates.io/crates/linux-raw-sys/linux-raw-sys-0.12.1.crate)
 - [log 0.4.35](https://static.crates.io/crates/log/log-0.4.35.crate)
+- [lzma-rust2 0.16.5](https://static.crates.io/crates/lzma-rust2/lzma-rust2-0.16.5.crate)
 - [memchr 2.8.3](https://static.crates.io/crates/memchr/memchr-2.8.3.crate)
 - [memoffset 0.9.1](https://static.crates.io/crates/memoffset/memoffset-0.9.1.crate)
 - [once_cell 1.21.4](https://static.crates.io/crates/once_cell/once_cell-1.21.4.crate)
@@ -74,6 +89,7 @@ These are the original crate archives for the locked x86-64 Linux build, includi
 - [pango-sys 0.18.0](https://static.crates.io/crates/pango-sys/pango-sys-0.18.0.crate)
 - [pangocairo 0.18.0](https://static.crates.io/crates/pangocairo/pangocairo-0.18.0.crate)
 - [pangocairo-sys 0.18.0](https://static.crates.io/crates/pangocairo-sys/pangocairo-sys-0.18.0.crate)
+- [pbkdf2 0.12.2](https://static.crates.io/crates/pbkdf2/pbkdf2-0.12.2.crate)
 - [pin-project-lite 0.2.17](https://static.crates.io/crates/pin-project-lite/pin-project-lite-0.2.17.crate)
 - [pkg-config 0.3.34](https://static.crates.io/crates/pkg-config/pkg-config-0.3.34.crate)
 - [proc-macro-crate 1.3.1](https://static.crates.io/crates/proc-macro-crate/proc-macro-crate-1.3.1.crate)
@@ -93,9 +109,13 @@ These are the original crate archives for the locked x86-64 Linux build, includi
 - [serde_json 1.0.154](https://static.crates.io/crates/serde_json/serde_json-1.0.154.crate)
 - [serde_spanned 0.6.9](https://static.crates.io/crates/serde_spanned/serde_spanned-0.6.9.crate)
 - [serde_spanned 1.1.3](https://static.crates.io/crates/serde_spanned/serde_spanned-1.1.3.crate)
+- [sevenz-rust2 0.20.2](https://static.crates.io/crates/sevenz-rust2/sevenz-rust2-0.20.2.crate)
+- [sha1 0.10.7](https://static.crates.io/crates/sha1/sha1-0.10.7.crate)
+- [sha2 0.10.9](https://static.crates.io/crates/sha2/sha2-0.10.9.crate)
 - [shlex 2.0.1](https://static.crates.io/crates/shlex/shlex-2.0.1.crate)
 - [slab 0.4.12](https://static.crates.io/crates/slab/slab-0.4.12.crate)
 - [smallvec 1.16.6](https://static.crates.io/crates/smallvec/smallvec-1.16.6.crate)
+- [subtle 2.6.1](https://static.crates.io/crates/subtle/subtle-2.6.1.crate)
 - [syn 1.0.109](https://static.crates.io/crates/syn/syn-1.0.109.crate)
 - [syn 2.0.119](https://static.crates.io/crates/syn/syn-2.0.119.crate)
 - [syn 3.0.10](https://static.crates.io/crates/syn/syn-3.0.10.crate)
@@ -113,6 +133,7 @@ These are the original crate archives for the locked x86-64 Linux build, includi
 - [toml_edit 0.20.2](https://static.crates.io/crates/toml_edit/toml_edit-0.20.2.crate)
 - [toml_parser 1.1.5+spec-1.1.0](https://static.crates.io/crates/toml_parser/toml_parser-1.1.5+spec-1.1.0.crate)
 - [toml_writer 1.2.0+spec-1.1.0](https://static.crates.io/crates/toml_writer/toml_writer-1.2.0+spec-1.1.0.crate)
+- [typenum 1.20.1](https://static.crates.io/crates/typenum/typenum-1.20.1.crate)
 - [unicode-ident 1.0.27](https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.27.crate)
 - [version-compare 0.2.1](https://static.crates.io/crates/version-compare/version-compare-0.2.1.crate)
 - [version_check 0.9.5](https://static.crates.io/crates/version_check/version_check-0.9.5.crate)
@@ -124,4 +145,6 @@ These are the original crate archives for the locked x86-64 Linux build, includi
 - [wayland-sys 0.31.11](https://static.crates.io/crates/wayland-sys/wayland-sys-0.31.11.crate)
 - [winnow 0.5.40](https://static.crates.io/crates/winnow/winnow-0.5.40.crate)
 - [winnow 1.0.5](https://static.crates.io/crates/winnow/winnow-1.0.5.crate)
+- [zeroize 1.9.2](https://static.crates.io/crates/zeroize/zeroize-1.9.2.crate)
+- [zlib-rs 0.6.10](https://static.crates.io/crates/zlib-rs/zlib-rs-0.6.10.crate)
 - [zmij 1.0.23](https://static.crates.io/crates/zmij/zmij-1.0.23.crate)

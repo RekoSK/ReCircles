@@ -12,7 +12,7 @@ use crate::file_op_protocol::{
 };
 use crate::file_ops::{self, OpOutcome, OpProgress};
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use zeroize::Zeroizing;
+
+const MAX_SECRET_BYTES: u64 = 64 * 1024;
 
 const PROGRESS_WRITE_INTERVAL: Duration = Duration::from_millis(120);
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_millis(200);
@@ -115,9 +118,49 @@ impl Drop for ControlServer {
     }
 }
 
+fn read_secret_from_stdin() -> Result<Zeroizing<String>, String> {
+    let mut raw = Zeroizing::new(Vec::new());
+    io::stdin()
+        .take(MAX_SECRET_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|err| format!("Could not read archive password from pipe: {err}"))?;
+    if raw.len() as u64 > MAX_SECRET_BYTES {
+        return Err("Archive password exceeds maximum supported length".into());
+    }
+    let text = String::from_utf8(std::mem::take(&mut *raw))
+        .map_err(|_| "Archive password is not valid UTF-8".to_owned())?;
+    Ok(Zeroizing::new(text))
+}
+
 /// Entrypoint for `recircles --file-op-worker <op_dir>`.
 pub fn run_worker_cli(op_dir: &Path) -> ExitCode {
-    match run_worker(op_dir) {
+    let secret = match read_spec(op_dir) {
+        Ok(spec)
+            if matches!(
+                spec.action,
+                OpAction::Archive {
+                    encrypted: true,
+                    ..
+                } | OpAction::Extract {
+                    encrypted: true,
+                    ..
+                } | OpAction::ExtractMembers {
+                    encrypted: true,
+                    ..
+                }
+            ) =>
+        {
+            match read_secret_from_stdin() {
+                Ok(pw) => Some(pw),
+                Err(err) => {
+                    eprintln!("ReCircles worker: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        _ => None,
+    };
+    match run_worker_with_secret(op_dir, secret) {
         Ok(_) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("ReCircles worker: {err}");
@@ -128,7 +171,17 @@ pub fn run_worker_cli(op_dir: &Path) -> ExitCode {
 
 /// Runs the file operation described by `<op_dir>/spec.json`, updating
 /// `<op_dir>/state.json` until completion.
+#[allow(dead_code)]
 pub fn run_worker(op_dir: &Path) -> Result<OpOutcome, String> {
+    run_worker_with_secret(op_dir, None)
+}
+
+/// Runs the file operation described by `<op_dir>/spec.json`, optionally using
+/// an in-memory secret delivered out-of-band (never stored on disk).
+pub fn run_worker_with_secret(
+    op_dir: &Path,
+    secret: Option<Zeroizing<String>>,
+) -> Result<OpOutcome, String> {
     let spec =
         read_spec(op_dir).map_err(|err| format!("Could not read {}: {err}", op_dir.display()))?;
     let progress = OpProgress::new();
@@ -246,7 +299,104 @@ pub fn run_worker(op_dir: &Path) -> Result<OpOutcome, String> {
             policy,
         } => file_ops::execute_paste(*transfer, sources, dest_dir, *policy, &progress),
         OpAction::Delete { delete, paths } => file_ops::execute_delete(*delete, paths, &progress),
+        OpAction::Archive {
+            format,
+            sources,
+            dest_path,
+            encrypted,
+        } => {
+            if *encrypted {
+                match secret.as_deref().filter(|s| !s.is_empty()) {
+                    Some(pw) => crate::archive::execute_archive(
+                        *format,
+                        sources,
+                        dest_path,
+                        Some(pw),
+                        &progress,
+                    ),
+                    None => {
+                        let mut failed = OpOutcome::default();
+                        failed.record_err("Missing archive password".into());
+                        failed
+                    }
+                }
+            } else {
+                crate::archive::execute_archive(*format, sources, dest_path, None, &progress)
+            }
+        }
+        OpAction::Extract {
+            format,
+            archive_path,
+            dest_dir,
+            target,
+            encrypted,
+        } => {
+            if *encrypted {
+                match secret.as_deref().filter(|s| !s.is_empty()) {
+                    Some(pw) => crate::archive::execute_extract(
+                        *format,
+                        archive_path,
+                        dest_dir,
+                        *target,
+                        Some(pw),
+                        &progress,
+                    ),
+                    None => {
+                        let mut failed = OpOutcome::default();
+                        failed.record_err("Missing archive password".into());
+                        failed
+                    }
+                }
+            } else {
+                crate::archive::execute_extract(
+                    *format,
+                    archive_path,
+                    dest_dir,
+                    *target,
+                    None,
+                    &progress,
+                )
+            }
+        }
+        OpAction::ExtractMembers {
+            format,
+            archive_path,
+            dest_dir,
+            members,
+            cut,
+            encrypted,
+        } => {
+            if *encrypted {
+                match secret.as_deref().filter(|s| !s.is_empty()) {
+                    Some(pw) => crate::archive::execute_extract_selected(
+                        *format,
+                        archive_path,
+                        dest_dir,
+                        members,
+                        *cut,
+                        Some(pw),
+                        &progress,
+                    ),
+                    None => {
+                        let mut failed = OpOutcome::default();
+                        failed.record_err("Missing archive password".into());
+                        failed
+                    }
+                }
+            } else {
+                crate::archive::execute_extract_selected(
+                    *format,
+                    archive_path,
+                    dest_dir,
+                    members,
+                    *cut,
+                    None,
+                    &progress,
+                )
+            }
+        }
     };
+    drop(secret);
 
     {
         let (lock, cvar) = &*done_signal;
@@ -384,6 +534,78 @@ mod tests {
         let del_state = read_state(&op_del_dir).unwrap();
         assert!(del_state.finished);
         assert_eq!(del_state.summary.as_deref(), Some("Deleted 2 items"));
+
+        // Now archive the original source files into a .zip via the worker.
+        let op_arc_dir = root.join("op-arc");
+        create_private_dir(&op_arc_dir).unwrap();
+        let archive_path = dst_dir.join("bundle.zip");
+        let arc_spec = OpSpec {
+            id: "test-arc".into(),
+            title: "Archiving 2 items".into(),
+            accent: [1.0, 0.62, 0.28],
+            prefer_bytes: true,
+            notifier: OpNotifier::Launcher,
+            action: OpAction::Archive {
+                format: crate::archive::ArchiveFormat::Zip,
+                sources: vec![f1.clone(), f2.clone()],
+                dest_path: archive_path.clone(),
+                encrypted: false,
+            },
+        };
+        write_spec(&op_arc_dir, &arc_spec).unwrap();
+
+        let arc_outcome = run_worker(&op_arc_dir).unwrap();
+        assert_eq!(arc_outcome.completed, 2);
+        assert!(!arc_outcome.cancelled);
+        assert_eq!(arc_outcome.error_count, 0);
+        assert!(archive_path.is_file());
+        let arc_state = read_state(&op_arc_dir).unwrap();
+        assert!(arc_state.finished);
+        assert_eq!(
+            arc_state.summary.as_deref(),
+            Some("Archived 2 items to bundle.zip")
+        );
+
+        // Encrypted .7z archive via out-of-band secret: secret must never touch spec.json or state.json.
+        let op_enc_dir = root.join("op-enc");
+        create_private_dir(&op_enc_dir).unwrap();
+        let enc_path = dst_dir.join("vault.7z");
+        let dummy_pw = "worker-pipe-secret-99";
+        let enc_spec = OpSpec {
+            id: "test-enc".into(),
+            title: "Archiving 2 items".into(),
+            accent: [1.0, 0.62, 0.28],
+            prefer_bytes: true,
+            notifier: OpNotifier::Launcher,
+            action: OpAction::Archive {
+                format: crate::archive::ArchiveFormat::SevenZ,
+                sources: vec![f1, f2],
+                dest_path: enc_path.clone(),
+                encrypted: true,
+            },
+        };
+        write_spec(&op_enc_dir, &enc_spec).unwrap();
+        let enc_outcome =
+            run_worker_with_secret(&op_enc_dir, Some(Zeroizing::new(dummy_pw.into()))).unwrap();
+        assert_eq!(enc_outcome.completed, 2);
+        assert_eq!(enc_outcome.error_count, 0, "{:?}", enc_outcome.first_error);
+        assert!(enc_path.is_file());
+
+        let spec_raw = fs::read_to_string(op_enc_dir.join(file_op_protocol::SPEC_FILE)).unwrap();
+        let state_raw = fs::read_to_string(op_enc_dir.join(file_op_protocol::STATE_FILE)).unwrap();
+        assert!(!spec_raw.contains(dummy_pw));
+        assert!(!state_raw.contains(dummy_pw));
+
+        // Missing password on an encrypted spec must fail cleanly.
+        let op_missing_dir = root.join("op-missing-pw");
+        create_private_dir(&op_missing_dir).unwrap();
+        write_spec(&op_missing_dir, &enc_spec).unwrap();
+        let missing_outcome = run_worker(&op_missing_dir).unwrap();
+        assert_eq!(missing_outcome.error_count, 1);
+        assert_eq!(
+            missing_outcome.first_error.as_deref(),
+            Some("Missing archive password")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

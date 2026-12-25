@@ -1,4 +1,5 @@
 mod apps;
+mod archive;
 mod bluetooth;
 mod circle;
 mod clipboard;

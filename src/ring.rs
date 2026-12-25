@@ -4388,7 +4388,7 @@ pub fn draw_help_overlay(
 ) -> Result<Region, cairo::Error> {
     let base_scale = geom.scale * view.motion.scale().max(0.01);
     let box_w = 468.0;
-    let box_h = 565.0;
+    let box_h = 592.0;
     let max_scale_x = ((viewport.0 - 24.0) / box_w).max(0.25);
     let max_scale_y = ((viewport.1 - 24.0) / box_h).max(0.25);
     let scale = base_scale.min(max_scale_x).min(max_scale_y);
@@ -4494,6 +4494,7 @@ pub fn draw_help_overlay(
         fmt_list(&kb.file_mark_delete),
         fmt_list(&kb.file_delete)
     );
+    let file_archive_k = fmt_list(&kb.file_archive);
     let file_new_k = fmt_list(&kb.file_new);
     let rename_k = fmt_list(&kb.rename);
     let fav_k = fmt_list(&kb.favorite);
@@ -4515,7 +4516,7 @@ pub fn draw_help_overlay(
     cr.set_line_width(1.0);
     cr.stroke()?;
 
-    let rows: [(&str, &str); 17] = [
+    let rows: [(&str, &str); 18] = [
         ("Next / Previous", &next_prev),
         ("Activate / Secondary", &act_sec),
         ("Open Current Folder", &open_dir),
@@ -4526,6 +4527,7 @@ pub fn draw_help_overlay(
         ("Copy Folder Path / Paste", &file_paths),
         ("Toggle / Select All / Clear", &file_select),
         ("Mark / Delete", &file_del),
+        ("Archive Files", &file_archive_k),
         ("New Folder / File", &file_new_k),
         ("Rename File / App", &rename_k),
         ("Favorite File / App", &fav_k),

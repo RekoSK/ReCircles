@@ -1,5 +1,6 @@
 use crate::{
     apps,
+    archive::{self, ArchiveFormat, ArchiveTreeEntry, ExtractTarget},
     bluetooth::{self, BluetoothAction, BluetoothState, BluetoothView, PairPrompt},
     clipboard::{self, ClipboardEntry, ClipboardItem},
     config::{self, AppConfig, CompiledKeybinds, ConfigStore, StartTarget},
@@ -24,6 +25,7 @@ use crate::{
     windows,
 };
 use reko_lib::wayland_blur::Blur;
+use zeroize::Zeroizing;
 use gtk::{
     cairo,
     gdk::{self, keys::constants as key},
@@ -727,6 +729,37 @@ enum InputCallback {
     CreateFileEntry {
         dir: PathBuf,
     },
+    CreateArchive {
+        format: ArchiveFormat,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        encrypted: bool,
+    },
+    CreateArchivePassword {
+        format: ArchiveFormat,
+        sources: Vec<PathBuf>,
+        dest_path: PathBuf,
+    },
+    ExtractArchivePassword {
+        format: ArchiveFormat,
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        target: ExtractTarget,
+    },
+    OpenArchivePassword {
+        format: ArchiveFormat,
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        folder_stem: String,
+        encrypted: bool,
+    },
+    ExtractMembersPassword {
+        format: ArchiveFormat,
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        members: Vec<String>,
+        cut: bool,
+    },
     RenameApp {
         id: String,
         original_name: String,
@@ -773,6 +806,28 @@ impl ActiveInputPrompt {
         self.selected_button = None;
         self.pressed_button = None;
         self.callback = InputCallback::WifiHiddenPassword { ssid };
+    }
+
+    fn transition_to_archive_password(
+        &mut self,
+        format: ArchiveFormat,
+        sources: Vec<PathBuf>,
+        dest_path: PathBuf,
+    ) {
+        self.title = "Archive Password".into();
+        self.placeholder = "Archive password…".into();
+        self.text.clear();
+        self.error = None;
+        self.password = true;
+        self.reveal_password = false;
+        self.allow_empty = false;
+        self.selected_button = None;
+        self.pressed_button = None;
+        self.callback = InputCallback::CreateArchivePassword {
+            format,
+            sources,
+            dest_path,
+        };
     }
 
     fn to_input_state(
@@ -841,6 +896,194 @@ enum ColorDrag {
     Hue,
 }
 
+struct ActiveArchiveView {
+    format: ArchiveFormat,
+    archive_path: PathBuf,
+    dest_dir: PathBuf,
+    folder_stem: String,
+    encrypted: bool,
+    password: Option<Zeroizing<String>>,
+    entries: Vec<ArchiveTreeEntry>,
+    subdir: String,
+    saved_query: String,
+}
+
+impl ActiveArchiveView {
+    fn archive_name(&self) -> String {
+        self.archive_path
+            .file_name()
+            .unwrap_or(self.archive_path.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn title(&self) -> String {
+        let name = self.archive_name();
+        if self.subdir.is_empty() {
+            name
+        } else {
+            format!("{name}/{}", self.subdir)
+        }
+    }
+
+    fn items(&self, query: &str) -> Vec<Target> {
+        archive::children_at_subdir(&self.entries, &self.subdir, query)
+            .into_iter()
+            .map(|entry| {
+                Target::File(files::FileEntry {
+                    path: PathBuf::from(entry.path),
+                    is_dir: entry.is_dir,
+                    is_home: false,
+                    completion: None,
+                })
+            })
+            .collect()
+    }
+
+    fn step_up_subdir(&mut self) -> bool {
+        if self.subdir.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.subdir.rfind('/') {
+            self.subdir.truncate(pos);
+        } else {
+            self.subdir.clear();
+        }
+        true
+    }
+}
+
+struct ArchiveSelection {
+    op: FileMark,
+    format: ArchiveFormat,
+    archive_path: PathBuf,
+    encrypted: bool,
+    password: Option<Zeroizing<String>>,
+    members: Vec<String>,
+    set: HashSet<String>,
+}
+
+impl ArchiveSelection {
+    fn new_for_view(view: &ActiveArchiveView, op: FileMark) -> Self {
+        Self {
+            op,
+            format: view.format,
+            archive_path: view.archive_path.clone(),
+            encrypted: view.encrypted,
+            password: view.password.clone(),
+            members: Vec::new(),
+            set: HashSet::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    fn is_animated(&self) -> bool {
+        !self.members.is_empty() && self.op.is_animated()
+    }
+
+    fn mark_for(&self, archive_path: &Path, member: &Path) -> Option<FileMark> {
+        if self.archive_path != archive_path {
+            return None;
+        }
+        let key = member.to_string_lossy();
+        self.set.contains(key.as_ref()).then_some(self.op)
+    }
+
+    fn badge(&self) -> Option<(FileMark, String)> {
+        let n = self.members.len();
+        if n == 0 {
+            return None;
+        }
+        let label = match self.op {
+            FileMark::Copy => format!("Copy {n}"),
+            FileMark::Cut => format!("Move {n}"),
+            FileMark::Selected => format!("Selected {n}"),
+            FileMark::Delete | FileMark::Favorite => return None,
+        };
+        Some((self.op, label))
+    }
+
+    fn idle_hint(&self) -> Option<String> {
+        let n = self.members.len();
+        if n == 0 {
+            return None;
+        }
+        let unit = if n == 1 { "item" } else { "items" };
+        let text = match self.op {
+            FileMark::Copy => format!("Ready to copy {n} {unit} from archive · Paste in a folder"),
+            FileMark::Cut => format!("Ready to move {n} {unit} from archive · Paste in a folder"),
+            FileMark::Selected => format!("{n} {unit} selected · Ctrl+C copy or Ctrl+X cut"),
+            FileMark::Delete | FileMark::Favorite => return None,
+        };
+        Some(text)
+    }
+
+    fn stage_member(&mut self, op: FileMark, member: String) -> usize {
+        if self.op == FileMark::Selected && !self.members.is_empty() {
+            self.op = op;
+            if self.set.insert(member.clone()) {
+                self.members.push(member);
+            }
+            return self.members.len();
+        }
+        if self.op == op {
+            if self.set.insert(member.clone()) {
+                self.members.push(member);
+            }
+            return self.members.len();
+        }
+        if self.set.contains(&member) {
+            self.op = op;
+            return self.members.len();
+        }
+        self.members.clear();
+        self.set.clear();
+        self.op = op;
+        self.set.insert(member.clone());
+        self.members.push(member);
+        1
+    }
+
+    fn toggle_member(&mut self, member: String) -> usize {
+        if self.set.remove(&member) {
+            self.members.retain(|m| m != &member);
+            self.members.len()
+        } else {
+            self.stage_member(self.op, member)
+        }
+    }
+
+    fn convert_selected(&mut self, op: FileMark) -> Option<usize> {
+        if self.op == FileMark::Selected && !self.members.is_empty() {
+            self.op = op;
+            Some(self.members.len())
+        } else {
+            None
+        }
+    }
+
+    fn select_all(&mut self, members: Vec<String>) -> usize {
+        if members.is_empty() {
+            return 0;
+        }
+        let keep_op = matches!(self.op, FileMark::Copy | FileMark::Cut) && !self.members.is_empty();
+        if !keep_op {
+            self.op = FileMark::Selected;
+        }
+        self.members.clear();
+        self.set.clear();
+        for m in members {
+            if self.set.insert(m.clone()) {
+                self.members.push(m);
+            }
+        }
+        self.members.len()
+    }
+}
+
 #[derive(Default)]
 struct FileSelection {
     op: Option<FileMark>,
@@ -897,7 +1140,7 @@ impl FileSelection {
             FileMark::Copy => format!("Ready to copy {n} {unit} · Paste or unselect"),
             FileMark::Cut => format!("Ready to move {n} {unit} · Paste or unselect"),
             FileMark::Delete => format!("{n} {unit} marked for delete · Press Delete"),
-            FileMark::Selected => format!("{n} {unit} selected · Copy, move, or delete"),
+            FileMark::Selected => format!("{n} {unit} selected · Copy, move, delete, or archive"),
             FileMark::Favorite => return None,
         };
         Some(text)
@@ -1096,8 +1339,8 @@ impl ActiveClipboardPrompt {
             }
         };
         let choices = vec![
-            Target::Clipboard(ClipboardEntry::CancelDelete),
             Target::Clipboard(confirm),
+            Target::Clipboard(ClipboardEntry::CancelDelete),
         ];
         (title, message, choices)
     }
@@ -1134,16 +1377,16 @@ impl ActiveNotificationPrompt {
         };
         vec![
             Target::NotificationPrompt(NotificationPromptItem {
-                label: "Cancel".into(),
-                detail: "Keep selected notifications".into(),
-                icon: ring::Icon::ToggleOff,
-                action: NotificationPromptAction::CancelDelete,
-            }),
-            Target::NotificationPrompt(NotificationPromptItem {
                 label: format!("Delete {n} {unit}"),
                 detail: format!("Permanently remove {n} {unit} from JANODI"),
                 icon: ring::Icon::Forget,
                 action: NotificationPromptAction::ConfirmDelete,
+            }),
+            Target::NotificationPrompt(NotificationPromptItem {
+                label: "Cancel".into(),
+                detail: "Keep selected notifications".into(),
+                icon: ring::Icon::ToggleOff,
+                action: NotificationPromptAction::CancelDelete,
             }),
         ]
     }
@@ -1167,6 +1410,38 @@ enum ActiveFilePrompt {
         name: String,
         saved_query: String,
     },
+    ArchiveFormat {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        saved_query: String,
+    },
+    ArchiveEncryption {
+        format: ArchiveFormat,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        saved_query: String,
+    },
+    ExtractArchive {
+        format: ArchiveFormat,
+        file: files::FileEntry,
+        dest_dir: PathBuf,
+        folder_stem: String,
+        encrypted: bool,
+        encrypted_headers: bool,
+        saved_query: String,
+    },
+    ExtractArchiveItem {
+        format: ArchiveFormat,
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        folder_stem: String,
+        encrypted: bool,
+        password: Option<Zeroizing<String>>,
+        member_path: String,
+        member_label: String,
+        archive_saved_query: String,
+        saved_query: String,
+    },
 }
 
 impl ActiveFilePrompt {
@@ -1174,7 +1449,11 @@ impl ActiveFilePrompt {
         match self {
             Self::ConfirmDelete { saved_query, .. }
             | Self::PasteConflict { saved_query, .. }
-            | Self::CreateEntryKind { saved_query, .. } => saved_query,
+            | Self::CreateEntryKind { saved_query, .. }
+            | Self::ArchiveFormat { saved_query, .. }
+            | Self::ArchiveEncryption { saved_query, .. }
+            | Self::ExtractArchive { saved_query, .. }
+            | Self::ExtractArchiveItem { saved_query, .. } => saved_query,
         }
     }
 
@@ -1199,6 +1478,24 @@ impl ActiveFilePrompt {
                 }
             }
             Self::CreateEntryKind { name, .. } => format!("Create \"{name}\" as…"),
+            Self::ArchiveFormat { sources, .. } => {
+                if sources.len() == 1 {
+                    let name = sources[0]
+                        .file_name()
+                        .unwrap_or(sources[0].as_os_str())
+                        .to_string_lossy();
+                    format!("Archive \"{name}\"")
+                } else {
+                    format!("Archive {} items", sources.len())
+                }
+            }
+            Self::ArchiveEncryption { format, .. } => {
+                format!("Encrypt Archive ({})?", format.extension())
+            }
+            Self::ExtractArchive { file, .. } => format!("Extract \"{}\"", file.label()),
+            Self::ExtractArchiveItem { member_label, .. } => {
+                format!("Extract \"{member_label}\"?")
+            }
         }
     }
 
@@ -1207,18 +1504,22 @@ impl ActiveFilePrompt {
             Self::ConfirmDelete { .. } => "Choose how to remove the selected files".into(),
             Self::PasteConflict { .. } => "Choose how to resolve existing items".into(),
             Self::CreateEntryKind { .. } => "Choose whether to create a file or a folder".into(),
+            Self::ArchiveFormat { .. } => "Choose an archive format".into(),
+            Self::ArchiveEncryption { .. } => "Choose whether to encrypt the archive".into(),
+            Self::ExtractArchive { encrypted, .. } => {
+                if *encrypted {
+                    "Password-protected · Choose how to extract or open".into()
+                } else {
+                    "Choose how to extract or browse this archive".into()
+                }
+            }
+            Self::ExtractArchiveItem { .. } => "Extract this file or the full archive".into(),
         }
     }
 
     fn items(&self) -> Vec<Target> {
         match self {
             Self::ConfirmDelete { .. } => vec![
-                Target::FilePrompt(FilePromptItem {
-                    label: "Cancel".into(),
-                    detail: "Keep selected files".into(),
-                    icon: ring::Icon::ToggleOff,
-                    action: FilePromptAction::CancelDelete,
-                }),
                 Target::FilePrompt(FilePromptItem {
                     label: "Move to Trash".into(),
                     detail: "Move to system trash (recoverable)".into(),
@@ -1231,16 +1532,16 @@ impl ActiveFilePrompt {
                     icon: ring::Icon::Forget,
                     action: FilePromptAction::PermanentDelete,
                 }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Cancel".into(),
+                    detail: "Keep selected files".into(),
+                    icon: ring::Icon::ToggleOff,
+                    action: FilePromptAction::CancelDelete,
+                }),
             ],
             Self::PasteConflict {
                 has_dir_conflict, ..
             } => vec![
-                Target::FilePrompt(FilePromptItem {
-                    label: "Cancel".into(),
-                    detail: "Stop paste operation".into(),
-                    icon: ring::Icon::ToggleOff,
-                    action: FilePromptAction::CancelPaste,
-                }),
                 Target::FilePrompt(FilePromptItem {
                     label: "Rename (keep both)".into(),
                     detail: "Keep both (append copy suffix)".into(),
@@ -1261,6 +1562,12 @@ impl ActiveFilePrompt {
                     icon: ring::Icon::Forget,
                     action: FilePromptAction::MergeOverwritePaste,
                 }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Cancel".into(),
+                    detail: "Stop paste operation".into(),
+                    icon: ring::Icon::ToggleOff,
+                    action: FilePromptAction::CancelPaste,
+                }),
             ],
             Self::CreateEntryKind { name, .. } => vec![
                 Target::FilePrompt(FilePromptItem {
@@ -1280,6 +1587,108 @@ impl ActiveFilePrompt {
                     detail: "Do not create anything".into(),
                     icon: ring::Icon::ToggleOff,
                     action: FilePromptAction::CancelCreate,
+                }),
+            ],
+            Self::ArchiveFormat { .. } => vec![
+                Target::FilePrompt(FilePromptItem {
+                    label: "tar.gz".into(),
+                    detail: "Create a gzip-compressed .tar.gz archive".into(),
+                    icon: ring::Icon::Files,
+                    action: FilePromptAction::ArchiveTarGz,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "zip".into(),
+                    detail: "Create a compressed .zip archive".into(),
+                    icon: ring::Icon::Files,
+                    action: FilePromptAction::ArchiveZip,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "7z".into(),
+                    detail: "Create a compressed .7z archive".into(),
+                    icon: ring::Icon::Files,
+                    action: FilePromptAction::ArchiveSevenZ,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Cancel".into(),
+                    detail: "Do not create an archive".into(),
+                    icon: ring::Icon::ToggleOff,
+                    action: FilePromptAction::CancelArchive,
+                }),
+            ],
+            Self::ArchiveEncryption { .. } => vec![
+                Target::FilePrompt(FilePromptItem {
+                    label: "No Encryption".into(),
+                    detail: "Create an unencrypted archive".into(),
+                    icon: ring::Icon::Files,
+                    action: FilePromptAction::ArchiveNoEncryption,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Encrypt with Password".into(),
+                    detail: "Protect the archive with a password".into(),
+                    icon: ring::Icon::WifiLocked,
+                    action: FilePromptAction::ArchiveEncrypt,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Cancel".into(),
+                    detail: "Do not create an archive".into(),
+                    icon: ring::Icon::ToggleOff,
+                    action: FilePromptAction::CancelArchiveEncryption,
+                }),
+            ],
+            Self::ExtractArchive { folder_stem, .. } => vec![
+                Target::FilePrompt(FilePromptItem {
+                    label: format!("Extract to \"{folder_stem}/\""),
+                    detail: format!("Extract contents into new folder \"{folder_stem}\""),
+                    icon: ring::Icon::Folder,
+                    action: FilePromptAction::ExtractSubfolder,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Extract Here".into(),
+                    detail: "Extract directly into this folder".into(),
+                    icon: ring::Icon::Files,
+                    action: FilePromptAction::ExtractHere,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Open".into(),
+                    detail: "Browse files inside this archive before extracting".into(),
+                    icon: ring::Icon::Submenu,
+                    action: FilePromptAction::OpenArchive,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Cancel".into(),
+                    detail: "Do not extract this archive".into(),
+                    icon: ring::Icon::ToggleOff,
+                    action: FilePromptAction::CancelExtract,
+                }),
+            ],
+            Self::ExtractArchiveItem {
+                folder_stem,
+                member_label,
+                ..
+            } => vec![
+                Target::FilePrompt(FilePromptItem {
+                    label: format!("Extract \"{member_label}\""),
+                    detail: "Extract only this file next to the archive".into(),
+                    icon: ring::Icon::File,
+                    action: FilePromptAction::ExtractSelectedItem,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: format!("Extract Archive to \"{folder_stem}/\""),
+                    detail: format!("Extract full archive into new folder \"{folder_stem}\""),
+                    icon: ring::Icon::Folder,
+                    action: FilePromptAction::ExtractSubfolder,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Extract Archive Here".into(),
+                    detail: "Extract full archive directly into the archive's folder".into(),
+                    icon: ring::Icon::Files,
+                    action: FilePromptAction::ExtractHere,
+                }),
+                Target::FilePrompt(FilePromptItem {
+                    label: "Cancel".into(),
+                    detail: "Keep browsing this archive".into(),
+                    icon: ring::Icon::ToggleOff,
+                    action: FilePromptAction::CancelExtract,
                 }),
             ],
         }
@@ -1430,6 +1839,8 @@ struct Picker {
     pressed_drive: Cell<Option<(usize, u32)>>,
     volume_monitor: RefCell<Option<gio::VolumeMonitor>>,
     file_selection: RefCell<FileSelection>,
+    archive_view: RefCell<Option<ActiveArchiveView>>,
+    archive_selection: RefCell<Option<ArchiveSelection>>,
     file_prompt: RefCell<Option<ActiveFilePrompt>>,
     file_op: RefCell<Option<ActiveFileOp>>,
     file_op_poll_gen: Cell<u64>,
@@ -1681,6 +2092,8 @@ impl Picker {
             volume_monitor: RefCell::new(None),
             pick_files,
             file_selection: RefCell::new(FileSelection::default()),
+            archive_view: RefCell::new(None),
+            archive_selection: RefCell::new(None),
             file_prompt: RefCell::new(None),
             file_op: RefCell::new(None),
             file_op_poll_gen: Cell::new(0),
@@ -1999,6 +2412,12 @@ impl Picker {
         if cleared_password {
             self.clear_sensitive_entry();
             self.sync_input_snapshot();
+        }
+        if let Some(view) = self.archive_view.borrow_mut().as_mut() {
+            view.password = None;
+        }
+        if let Some(sel) = self.archive_selection.borrow_mut().as_mut() {
+            sel.password = None;
         }
     }
 
@@ -2685,6 +3104,8 @@ impl Picker {
             .or_else(|| self.slider.borrow().as_ref().and_then(|s| s.selected_button));
         let menu = self.menu.borrow();
         let selection = self.file_selection.borrow();
+        let archive_view_ref = self.archive_view.borrow();
+        let archive_sel_ref = self.archive_selection.borrow();
         let notif_selection = self.notification_selection.borrow();
         let clipboard_selection = self.clipboard_selection.borrow();
         let cfg = self.config.borrow();
@@ -2738,10 +3159,18 @@ impl Picker {
                 },
                 active: target.is_active(),
                 mark: match target {
-                    Target::File(file) => selection.mark_for(&file.path).or_else(|| {
-                        (!file.is_home && cfg.files.is_favorite(&file.path))
-                            .then_some(FileMark::Favorite)
-                    }),
+                    Target::File(file) => {
+                        if let Some(view) = archive_view_ref.as_ref() {
+                            archive_sel_ref
+                                .as_ref()
+                                .and_then(|sel| sel.mark_for(&view.archive_path, &file.path))
+                        } else {
+                            selection.mark_for(&file.path).or_else(|| {
+                                (!file.is_home && cfg.files.is_favorite(&file.path))
+                                    .then_some(FileMark::Favorite)
+                            })
+                        }
+                    }
                     Target::App(app) => cfg
                         .apps
                         .is_favorite(&app.id)
@@ -2765,7 +3194,8 @@ impl Picker {
             && !has_input
             && !has_file_prompt
             && !progress_view
-            && selection.is_animated())
+            && (selection.is_animated()
+                || archive_sel_ref.as_ref().is_some_and(ArchiveSelection::is_animated)))
             || (mode == Mode::Notifications
                 && !has_input
                 && !has_notif_prompt
@@ -2776,6 +3206,8 @@ impl Picker {
                 && self.clipboard_prompt.borrow().is_none()
                 && !clipboard_selection.is_empty());
         drop(selection);
+        drop(archive_view_ref);
+        drop(archive_sel_ref);
         drop(notif_selection);
         let windowed = self.windowed.get();
         let has_query = if let Some(pr) = self.input_prompt.borrow().as_ref() {
@@ -3928,7 +4360,12 @@ impl Picker {
                     && !progress_view
                     && p.file_prompt.borrow().is_none()
                 {
-                    p.file_selection.borrow().badge()
+                    p.file_selection.borrow().badge().or_else(|| {
+                        p.archive_selection
+                            .borrow()
+                            .as_ref()
+                            .and_then(ArchiveSelection::badge)
+                    })
                 } else if menu.mode == Mode::Notifications
                     && !progress_view
                     && p.notification_prompt.borrow().is_none()
@@ -3979,7 +4416,12 @@ impl Picker {
                     && menu.message.is_empty()
                     && menu.selected.is_none()
                     && p.file_prompt.borrow().is_none()
-                    && let Some(hint) = p.file_selection.borrow().idle_hint()
+                    && let Some(hint) = p.file_selection.borrow().idle_hint().or_else(|| {
+                        p.archive_selection
+                            .borrow()
+                            .as_ref()
+                            .and_then(ArchiveSelection::idle_hint)
+                    })
                 {
                     hint
                 } else if menu.mode == Mode::Notifications
@@ -4626,6 +5068,7 @@ impl Picker {
                 if event.button() == 1
                     && let Some(i) = hit
                     && p.file_prompt.borrow().is_none()
+                    && p.archive_view.borrow().is_none()
                 {
                     let drag_info = {
                         let menu = p.menu.borrow();
@@ -5479,6 +5922,11 @@ impl Picker {
                 self.handle_file_delete(&query);
             }
             return glib::Propagation::Stop;
+        } else if mode == Mode::Files && kb.file_archive.matches(event) {
+            if !self.file_search_pending(mode) {
+                self.handle_file_archive(&query);
+            }
+            return glib::Propagation::Stop;
         } else if mode == Mode::Files && kb.file_new.matches(event) {
             if !self.file_search_pending(mode) {
                 self.handle_file_new(&query);
@@ -6118,6 +6566,13 @@ impl Picker {
                 self.step_back(Mode::Custom, "");
                 self.refresh();
             }
+            InputCallback::CreateArchive { .. }
+            | InputCallback::CreateArchivePassword { .. }
+            | InputCallback::ExtractArchivePassword { .. }
+            | InputCallback::OpenArchivePassword { .. }
+            | InputCallback::ExtractMembersPassword { .. } => {
+                self.restore_files_query(&saved_query);
+            }
             _ => {
                 self.refresh();
             }
@@ -6191,6 +6646,54 @@ impl Picker {
                         Err(())
                     }
                 }
+            } else if let InputCallback::CreateArchive {
+                format,
+                ref mut sources,
+                ref dest_dir,
+                encrypted,
+            } = pr.callback
+            {
+                match archive::validate_archive_name(dest_dir, &value, format) {
+                    Ok(dest_path) if encrypted => {
+                        let taken_sources = std::mem::take(sources);
+                        pr.transition_to_archive_password(format, taken_sources, dest_path);
+                        Ok(None)
+                    }
+                    Ok(_) => {
+                        pr.error = None;
+                        Ok(Some(value))
+                    }
+                    Err(err) => {
+                        pr.error = Some(err);
+                        Err(())
+                    }
+                }
+            } else if let InputCallback::ExtractArchivePassword {
+                format,
+                ref archive_path,
+                ..
+            }
+            | InputCallback::OpenArchivePassword {
+                format,
+                ref archive_path,
+                ..
+            }
+            | InputCallback::ExtractMembersPassword {
+                format,
+                ref archive_path,
+                ..
+            } = pr.callback
+            {
+                match archive::verify_extract_password(format, archive_path, &value) {
+                    Ok(()) => {
+                        pr.error = None;
+                        Ok(Some(value))
+                    }
+                    Err(err) => {
+                        pr.error = Some(err);
+                        Err(())
+                    }
+                }
             } else if matches!(pr.callback, InputCallback::RenameApp { .. })
                 && value.contains(['\n', '\r', '\0'])
             {
@@ -6211,6 +6714,11 @@ impl Picker {
                 return;
             }
             Ok(None) => {
+                if let Some(a) = self.input.accessible()
+                    && let Some(pr) = self.input_prompt.borrow().as_ref()
+                {
+                    a.set_name(&pr.title);
+                }
                 self.set_input_password_mode(true);
                 self.set_input("");
                 self.sync_input_snapshot();
@@ -6422,6 +6930,80 @@ impl Picker {
                     }
                 }
             }
+            InputCallback::CreateArchive {
+                format,
+                sources,
+                dest_dir,
+                ..
+            } => match archive::validate_archive_name(&dest_dir, &value, format) {
+                Ok(dest_path) => {
+                    self.start_file_archive(format, sources, dest_path, None, saved_query);
+                }
+                Err(err) => {
+                    self.pending_file_notice.replace(Some(err));
+                    self.restore_files_query(&saved_query);
+                }
+            },
+            InputCallback::CreateArchivePassword {
+                format,
+                sources,
+                dest_path,
+            } => {
+                self.start_file_archive(format, sources, dest_path, Some(&value), saved_query);
+                wipe_string(&mut value);
+            }
+            InputCallback::ExtractArchivePassword {
+                format,
+                archive_path,
+                dest_dir,
+                target,
+            } => {
+                self.start_file_extract(
+                    format,
+                    archive_path,
+                    dest_dir,
+                    target,
+                    Some(&value),
+                    saved_query,
+                );
+                wipe_string(&mut value);
+            }
+            InputCallback::OpenArchivePassword {
+                format,
+                archive_path,
+                dest_dir,
+                folder_stem,
+                encrypted,
+            } => {
+                let pw = Zeroizing::new(std::mem::take(&mut value));
+                self.open_archive_view(
+                    format,
+                    archive_path,
+                    dest_dir,
+                    folder_stem,
+                    encrypted,
+                    Some(pw),
+                    saved_query,
+                );
+            }
+            InputCallback::ExtractMembersPassword {
+                format,
+                archive_path,
+                dest_dir,
+                members,
+                cut,
+            } => {
+                self.start_file_extract_members(
+                    format,
+                    archive_path,
+                    dest_dir,
+                    members,
+                    cut,
+                    Some(&value),
+                    saved_query,
+                );
+                wipe_string(&mut value);
+            }
             InputCallback::RenameApp {
                 id,
                 original_name,
@@ -6533,6 +7115,30 @@ impl Picker {
     }
 
     fn step_back(self: &Rc<Self>, mode: Mode, query: &str) {
+        if mode == Mode::Files && self.archive_view.borrow().is_some() {
+            if !query.is_empty() {
+                self.set_input("");
+                return;
+            }
+            let stepped_up = {
+                let mut guard = self.archive_view.borrow_mut();
+                guard.as_mut().is_some_and(ActiveArchiveView::step_up_subdir)
+            };
+            if stepped_up {
+                self.hover_position.set(None);
+                self.scroll.borrow_mut().reset();
+                self.motion.borrow_mut().kick_nav(-1.0, self.animate.get());
+                self.filter();
+                return;
+            }
+            if let Some(view) = self.archive_view.borrow_mut().take() {
+                self.hover_position.set(None);
+                self.scroll.borrow_mut().reset();
+                self.motion.borrow_mut().kick_nav(-1.0, self.animate.get());
+                self.restore_files_query(&view.saved_query);
+                return;
+            }
+        }
         if mode != Mode::Files
             && !self.file_search_pending(mode)
             && let Some(text) = self.menu.borrow_mut().undo_completion()
@@ -7020,6 +7626,8 @@ impl Picker {
         self.clipboard_selection.borrow_mut().clear();
         self.clipboard_prompt.replace(None);
         self.file_selection.borrow_mut().clear();
+        self.archive_view.replace(None);
+        self.archive_selection.replace(None);
         self.file_prompt.replace(None);
         self.hovered_drive.set(None);
         self.pressed_drive.set(None);
@@ -7637,11 +8245,21 @@ impl Picker {
                     custom_title = Some(prompt.title());
                     idle_message = prompt.idle_message();
                     Some(prompt.items())
+                } else if let Some(view) = self.archive_view.borrow().as_ref() {
+                    custom_title = Some(view.title());
+                    idle_message = format!(
+                        "Inside {} · Click file to extract · Ctrl+C/X copy/cut · Esc back",
+                        view.archive_name()
+                    );
+                    Some(view.items(&query))
                 } else {
                     None
                 }
             }
         };
+        let archive_view_mode = mode == Mode::Files
+            && !file_prompt_mode
+            && self.archive_view.borrow().is_some();
         if mode != Mode::Custom && mode != Mode::Notifications {
             self.circle_view.replace(None);
             self.circle_level_key.replace(None);
@@ -7663,7 +8281,7 @@ impl Picker {
             menu.title.clear();
         }
         menu.idle_message = idle_message;
-        if mode == Mode::Files && !file_prompt_mode {
+        if mode == Mode::Files && !file_prompt_mode && !archive_view_mode {
             // Keep drawing the previous results until the directory worker has the next set.
             menu.selected = None;
             menu.pressed = None;
@@ -7673,6 +8291,12 @@ impl Picker {
             menu.results(entries);
             if prompt_mode && !menu.entries.is_empty() {
                 menu.selected = Some(0);
+            }
+            if mode == Mode::Files
+                && archive_view_mode
+                && let Some(notice) = self.pending_file_notice.borrow_mut().take()
+            {
+                menu.message = notice;
             }
             if mode == Mode::Notifications
                 && !notif_prompt_mode
@@ -7686,13 +8310,16 @@ impl Picker {
             menu.message = self.provider_error.borrow().clone().unwrap_or_default();
         }
         drop(menu);
-        let reload_recent_drives = mode == Mode::Files && query.is_empty() && !file_prompt_mode;
+        let reload_recent_drives =
+            mode == Mode::Files && query.is_empty() && !file_prompt_mode && !archive_view_mode;
         if !reload_recent_drives {
             self.hovered_drive.set(None);
             self.pressed_drive.set(None);
         }
-        let start_file_worker =
-            mode == Mode::Files && !file_prompt_mode && !self.file_worker.replace(true);
+        let start_file_worker = mode == Mode::Files
+            && !file_prompt_mode
+            && !archive_view_mode
+            && !self.file_worker.replace(true);
         self.refresh();
         if reload_recent_drives {
             self.reload_drives();
@@ -7701,7 +8328,10 @@ impl Picker {
             let p = self.clone();
             glib::MainContext::default().spawn_local(async move {
                 // Coalesce keystrokes while a slow directory is being read.
-                while p.menu.borrow().mode == Mode::Files && p.file_prompt.borrow().is_none() {
+                while p.menu.borrow().mode == Mode::Files
+                    && p.file_prompt.borrow().is_none()
+                    && p.archive_view.borrow().is_none()
+                {
                     let current = p.menu.borrow().query.clone();
                     let query = current.clone();
                     let history = p.history.borrow().clone();
@@ -7710,7 +8340,10 @@ impl Picker {
                         gio::spawn_blocking(move || files::entries(&query, &history, &files_cfg))
                             .await
                             .expect("directory worker");
-                    if p.menu.borrow().mode != Mode::Files || p.file_prompt.borrow().is_some() {
+                    if p.menu.borrow().mode != Mode::Files
+                        || p.file_prompt.borrow().is_some()
+                        || p.archive_view.borrow().is_some()
+                    {
                         break;
                     }
                     if p.menu.borrow().query != current {
@@ -8112,6 +8745,62 @@ impl Picker {
     }
 
     fn handle_file_stage(self: &Rc<Self>, action: Option<FileMark>) {
+        if self.archive_view.borrow().is_some() {
+            if matches!(action, Some(FileMark::Delete)) {
+                self.show_notice("Use Ctrl+X to cut items out of an archive".into());
+                return;
+            }
+            if let Some(op) = action {
+                let converted = self
+                    .archive_selection
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(|sel| sel.convert_selected(op));
+                if let Some(n) = converted {
+                    self.show_file_selection_message(op, n);
+                    return;
+                }
+            }
+            let target = {
+                let menu = self.menu.borrow();
+                menu.selected.and_then(|i| menu.visible().get(i)).cloned()
+            };
+            let Some(Target::File(entry)) = target else {
+                self.show_notice("Point at or select a file or folder first".into());
+                return;
+            };
+            let member = entry.path.to_string_lossy().into_owned();
+            self.file_selection.borrow_mut().clear();
+            let (op, n) = {
+                let view_guard = self.archive_view.borrow();
+                let Some(view) = view_guard.as_ref() else {
+                    return;
+                };
+                let mut sel_guard = self.archive_selection.borrow_mut();
+                let same_archive = sel_guard
+                    .as_ref()
+                    .is_some_and(|s| s.archive_path == view.archive_path);
+                if !same_archive {
+                    *sel_guard = Some(ArchiveSelection::new_for_view(
+                        view,
+                        action.unwrap_or(FileMark::Selected),
+                    ));
+                }
+                let sel = sel_guard.as_mut().unwrap();
+                let n = match action {
+                    Some(op) => sel.stage_member(op, member),
+                    None => sel.toggle_member(member),
+                };
+                let op = sel.op;
+                if sel.is_empty() {
+                    *sel_guard = None;
+                }
+                (op, n)
+            };
+            self.show_file_selection_message(op, n);
+            return;
+        }
+
         if let Some(op) = action {
             let converted = self.file_selection.borrow_mut().convert_selected(op);
             if let Some(n) = converted {
@@ -8136,6 +8825,7 @@ impl Picker {
             self.show_notice("Open a folder before staging Home".into());
             return;
         }
+        self.archive_selection.replace(None);
         let (op, n) = {
             let mut sel = self.file_selection.borrow_mut();
             let n = match action {
@@ -8148,6 +8838,42 @@ impl Picker {
     }
 
     fn handle_file_select_all(self: &Rc<Self>, query: &str) {
+        if self.archive_view.borrow().is_some() {
+            let members: Vec<String> = {
+                let menu = self.menu.borrow();
+                menu.entries
+                    .iter()
+                    .filter_map(|target| match target {
+                        Target::File(f) => Some(f.path.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            if members.is_empty() {
+                self.show_notice("Archive folder is empty".into());
+                return;
+            }
+            self.file_selection.borrow_mut().clear();
+            let (op, n) = {
+                let view_guard = self.archive_view.borrow();
+                let Some(view) = view_guard.as_ref() else {
+                    return;
+                };
+                let mut sel_guard = self.archive_selection.borrow_mut();
+                let same_archive = sel_guard
+                    .as_ref()
+                    .is_some_and(|s| s.archive_path == view.archive_path);
+                if !same_archive {
+                    *sel_guard = Some(ArchiveSelection::new_for_view(view, FileMark::Selected));
+                }
+                let sel = sel_guard.as_mut().unwrap();
+                let n = sel.select_all(members);
+                (sel.op, n)
+            };
+            self.show_file_selection_message(op, n);
+            return;
+        }
+
         if query.is_empty() && !self.pick_files {
             self.show_notice("Open a folder to select all files".into());
             return;
@@ -8168,6 +8894,7 @@ impl Picker {
             self.show_notice("Folder is empty".into());
             return;
         }
+        self.archive_selection.replace(None);
         let (op, n) = {
             let mut sel = self.file_selection.borrow_mut();
             let n = sel.select_all(paths);
@@ -8191,6 +8918,10 @@ impl Picker {
     }
 
     fn handle_file_new(self: &Rc<Self>, query: &str) {
+        if self.archive_view.borrow().is_some() {
+            self.show_notice("Exit the archive before creating new items".into());
+            return;
+        }
         let dir = match files::current_folder(query) {
             Ok(Some(entry)) => entry.path,
             Ok(None) => {
@@ -8215,6 +8946,10 @@ impl Picker {
     }
 
     fn handle_rename_file(self: &Rc<Self>) {
+        if self.archive_view.borrow().is_some() {
+            self.show_notice("Exit the archive before renaming files".into());
+            return;
+        }
         let target = {
             let menu = self.menu.borrow();
             menu.selected.and_then(|i| menu.visible().get(i)).cloned()
@@ -8301,6 +9036,10 @@ impl Picker {
     }
 
     fn handle_toggle_favorite_file(self: &Rc<Self>) {
+        if self.archive_view.borrow().is_some() {
+            self.show_notice("Exit the archive before starring files".into());
+            return;
+        }
         let (target, at_root) = {
             let menu = self.menu.borrow();
             (
@@ -8407,13 +9146,19 @@ impl Picker {
     }
 
     fn handle_file_clear_selection(self: &Rc<Self>) {
-        if self.file_selection.borrow_mut().clear() {
+        let cleared_files = self.file_selection.borrow_mut().clear();
+        let cleared_archive = self.archive_selection.borrow_mut().take().is_some();
+        if cleared_files || cleared_archive {
             self.menu.borrow_mut().message = "Selection cleared".into();
             self.refresh();
         }
     }
 
     fn handle_file_delete(self: &Rc<Self>, query: &str) {
+        if self.archive_view.borrow().is_some() {
+            self.show_notice("Use Ctrl+X to cut items out of an archive".into());
+            return;
+        }
         if let Some(notice) = self.file_op_busy_notice() {
             self.show_notice(notice);
             return;
@@ -8455,7 +9200,198 @@ impl Picker {
         });
     }
 
+    fn handle_file_archive(self: &Rc<Self>, query: &str) {
+        if self.archive_view.borrow().is_some() {
+            self.show_notice("Exit the archive before creating a new archive".into());
+            return;
+        }
+        if let Some(notice) = self.file_op_busy_notice() {
+            self.show_notice(notice);
+            return;
+        }
+        let dest_dir = match files::current_folder(query) {
+            Ok(Some(entry)) => entry.path,
+            Ok(None) => {
+                self.show_notice("Open a folder before archiving".into());
+                return;
+            }
+            Err(err) => {
+                self.error(err.to_string());
+                return;
+            }
+        };
+
+        let sources = {
+            let sel = self.file_selection.borrow();
+            match sel.op {
+                Some(FileMark::Selected) if !sel.is_empty() => sel.paths.clone(),
+                Some(FileMark::Copy | FileMark::Cut | FileMark::Delete) if !sel.is_empty() => {
+                    drop(sel);
+                    self.show_notice(
+                        "Unselect staged copy, move, or delete items before archiving".into(),
+                    );
+                    return;
+                }
+                _ => {
+                    drop(sel);
+                    let focused = {
+                        let menu = self.menu.borrow();
+                        menu.selected.and_then(|i| menu.visible().get(i)).cloned()
+                    };
+                    match focused {
+                        Some(Target::File(entry)) if !entry.is_home => vec![entry.path],
+                        Some(Target::File(_)) => {
+                            self.show_notice("Open a folder before archiving Home".into());
+                            return;
+                        }
+                        _ => {
+                            self.show_notice("Point at or select files to archive first".into());
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+
+        let saved_query = query.to_owned();
+        let op_id = self.op_gen.get().wrapping_add(1);
+        self.op_gen.set(op_id);
+        let p = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let inspect =
+                gio::spawn_blocking(move || archive::inspect_archive(&sources, &dest_dir))
+                    .await
+                    .expect("archive inspect worker");
+            if p.op_gen.get() != op_id
+                || p.menu.borrow().mode != Mode::Files
+                || p.file_prompt.borrow().is_some()
+                || p.input_prompt.borrow().is_some()
+            {
+                return;
+            }
+            if let Some(notice) = p.file_op_busy_notice() {
+                p.show_notice(notice);
+                return;
+            }
+            match inspect {
+                Err(err) => p.error(err),
+                Ok((valid_sources, canon_dest)) => {
+                    p.open_file_prompt(ActiveFilePrompt::ArchiveFormat {
+                        sources: valid_sources,
+                        dest_dir: canon_dest,
+                        saved_query,
+                    });
+                }
+            }
+        });
+    }
+
+    fn handle_file_extract(self: &Rc<Self>, file: files::FileEntry) {
+        if let Some(notice) = self.file_op_busy_notice() {
+            self.show_notice(notice);
+            return;
+        }
+        let saved_query = self.input.text().to_string();
+        let path = file.path.clone();
+        let op_id = self.op_gen.get().wrapping_add(1);
+        self.op_gen.set(op_id);
+        let p = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let inspect = gio::spawn_blocking(move || archive::inspect_extract(&path))
+                .await
+                .expect("extract inspect worker");
+            if p.op_gen.get() != op_id
+                || p.menu.borrow().mode != Mode::Files
+                || p.file_prompt.borrow().is_some()
+                || p.input_prompt.borrow().is_some()
+            {
+                return;
+            }
+            if let Some(notice) = p.file_op_busy_notice() {
+                p.show_notice(notice);
+                return;
+            }
+            match inspect {
+                Err(err) => p.error(err),
+                Ok(info) => {
+                    let mut entry = file;
+                    entry.path = info.archive_path;
+                    p.open_file_prompt(ActiveFilePrompt::ExtractArchive {
+                        format: info.format,
+                        file: entry,
+                        dest_dir: info.dest_dir,
+                        folder_stem: info.folder_stem,
+                        encrypted: info.encrypted,
+                        encrypted_headers: info.encrypted_headers,
+                        saved_query,
+                    });
+                }
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_archive_view(
+        self: &Rc<Self>,
+        format: ArchiveFormat,
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        folder_stem: String,
+        encrypted: bool,
+        password: Option<Zeroizing<String>>,
+        saved_query: String,
+    ) {
+        let op_id = self.op_gen.get().wrapping_add(1);
+        self.op_gen.set(op_id);
+        let path_for_worker = archive_path.clone();
+        let pw_for_worker = password.clone();
+        let p = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let listed = gio::spawn_blocking(move || {
+                archive::list_archive_entries(format, &path_for_worker, pw_for_worker.as_deref().map(String::as_str))
+            })
+            .await
+            .expect("archive list worker");
+            if p.op_gen.get() != op_id
+                || p.menu.borrow().mode != Mode::Files
+                || p.file_prompt.borrow().is_some()
+                || p.input_prompt.borrow().is_some()
+            {
+                return;
+            }
+            match listed {
+                Err(err) => {
+                    p.restore_files_query(&saved_query);
+                    p.error(err);
+                }
+                Ok(entries) => {
+                    p.hover_position.set(None);
+                    p.scroll.borrow_mut().reset();
+                    p.motion.borrow_mut().kick_nav(1.0, p.animate.get());
+                    p.archive_view.replace(Some(ActiveArchiveView {
+                        format,
+                        archive_path,
+                        dest_dir,
+                        folder_stem,
+                        encrypted,
+                        password,
+                        entries,
+                        subdir: String::new(),
+                        saved_query,
+                    }));
+                    p.menu.borrow_mut().query.clear();
+                    p.set_input("");
+                    p.filter();
+                }
+            }
+        });
+    }
+
     fn handle_file_paste(self: &Rc<Self>, query: &str) {
+        if self.archive_view.borrow().is_some() {
+            self.show_notice("Exit the archive before pasting".into());
+            return;
+        }
         if let Some(notice) = self.file_op_busy_notice() {
             self.show_notice(notice);
             return;
@@ -8471,6 +9407,82 @@ impl Picker {
                 return;
             }
         };
+
+        // Check if items were copied or cut from an opened archive.
+        let staged_archive = {
+            let guard = self.archive_selection.borrow();
+            guard.as_ref().and_then(|sel| {
+                if sel.is_empty() {
+                    return None;
+                }
+                match sel.op {
+                    FileMark::Copy => Some((
+                        sel.format,
+                        sel.archive_path.clone(),
+                        sel.members.clone(),
+                        false,
+                        sel.encrypted,
+                        sel.password.clone(),
+                    )),
+                    FileMark::Cut => Some((
+                        sel.format,
+                        sel.archive_path.clone(),
+                        sel.members.clone(),
+                        true,
+                        sel.encrypted,
+                        sel.password.clone(),
+                    )),
+                    _ => None,
+                }
+            })
+        };
+        if let Some((format, archive_path, members, cut, encrypted, password)) = staged_archive {
+            let saved_query = query.to_owned();
+            if encrypted && password.is_none() {
+                {
+                    let mut menu = self.menu.borrow_mut();
+                    menu.title.clear();
+                    menu.query = saved_query;
+                }
+                self.open_input_prompt(
+                    config::InputPromptConfig {
+                        title: Some("Archive Password".into()),
+                        placeholder: Some("Archive password…".into()),
+                        default: None,
+                        password: true,
+                        allow_empty: false,
+                        ..Default::default()
+                    },
+                    InputCallback::ExtractMembersPassword {
+                        format,
+                        archive_path,
+                        dest_dir,
+                        members,
+                        cut,
+                    },
+                );
+            } else {
+                self.start_file_extract_members(
+                    format,
+                    archive_path,
+                    dest_dir,
+                    members,
+                    cut,
+                    password.as_deref().map(String::as_str),
+                    saved_query,
+                );
+            }
+            return;
+        }
+        if self
+            .archive_selection
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| !s.is_empty() && s.op == FileMark::Selected)
+        {
+            self.show_notice("Copy or cut selected archive items before pasting".into());
+            return;
+        }
 
         let (kind, sources) = {
             let sel = self.file_selection.borrow();
@@ -8594,8 +9606,289 @@ impl Picker {
             | (
                 ActiveFilePrompt::CreateEntryKind { saved_query, .. },
                 FilePromptAction::CancelCreate,
+            )
+            | (
+                ActiveFilePrompt::ArchiveFormat { saved_query, .. },
+                FilePromptAction::CancelArchive,
+            )
+            | (
+                ActiveFilePrompt::ArchiveEncryption { saved_query, .. },
+                FilePromptAction::CancelArchiveEncryption,
+            )
+            | (
+                ActiveFilePrompt::ExtractArchive { saved_query, .. },
+                FilePromptAction::CancelExtract,
+            )
+            | (
+                ActiveFilePrompt::ExtractArchiveItem { saved_query, .. },
+                FilePromptAction::CancelExtract,
             ) => {
                 self.restore_files_query(&saved_query);
+            }
+            (
+                ActiveFilePrompt::ExtractArchive {
+                    format,
+                    file,
+                    dest_dir,
+                    folder_stem,
+                    encrypted,
+                    encrypted_headers,
+                    saved_query,
+                },
+                FilePromptAction::OpenArchive,
+            ) => {
+                if encrypted_headers {
+                    {
+                        let mut menu = self.menu.borrow_mut();
+                        menu.title.clear();
+                        menu.query = saved_query;
+                    }
+                    self.open_input_prompt(
+                        config::InputPromptConfig {
+                            title: Some("Archive Password".into()),
+                            placeholder: Some("Archive password…".into()),
+                            default: None,
+                            password: true,
+                            allow_empty: false,
+                            ..Default::default()
+                        },
+                        InputCallback::OpenArchivePassword {
+                            format,
+                            archive_path: file.path,
+                            dest_dir,
+                            folder_stem,
+                            encrypted,
+                        },
+                    );
+                } else {
+                    self.open_archive_view(
+                        format,
+                        file.path,
+                        dest_dir,
+                        folder_stem,
+                        encrypted,
+                        None,
+                        saved_query,
+                    );
+                }
+            }
+            (
+                ActiveFilePrompt::ExtractArchive {
+                    format,
+                    file,
+                    dest_dir,
+                    encrypted,
+                    saved_query,
+                    ..
+                },
+                FilePromptAction::ExtractSubfolder | FilePromptAction::ExtractHere,
+            ) => {
+                let target = if matches!(action, FilePromptAction::ExtractSubfolder) {
+                    ExtractTarget::Subfolder
+                } else {
+                    ExtractTarget::Here
+                };
+                if encrypted {
+                    {
+                        let mut menu = self.menu.borrow_mut();
+                        menu.title.clear();
+                        menu.query = saved_query;
+                    }
+                    self.open_input_prompt(
+                        config::InputPromptConfig {
+                            title: Some("Archive Password".into()),
+                            placeholder: Some("Archive password…".into()),
+                            default: None,
+                            password: true,
+                            allow_empty: false,
+                            ..Default::default()
+                        },
+                        InputCallback::ExtractArchivePassword {
+                            format,
+                            archive_path: file.path,
+                            dest_dir,
+                            target,
+                        },
+                    );
+                } else {
+                    self.start_file_extract(format, file.path, dest_dir, target, None, saved_query);
+                }
+            }
+            (
+                ActiveFilePrompt::ExtractArchiveItem {
+                    format,
+                    archive_path,
+                    dest_dir,
+                    encrypted,
+                    password,
+                    member_path,
+                    archive_saved_query,
+                    ..
+                },
+                FilePromptAction::ExtractSelectedItem,
+            ) => {
+                self.archive_view.replace(None);
+                if encrypted && password.is_none() {
+                    {
+                        let mut menu = self.menu.borrow_mut();
+                        menu.title.clear();
+                        menu.query = archive_saved_query;
+                    }
+                    self.open_input_prompt(
+                        config::InputPromptConfig {
+                            title: Some("Archive Password".into()),
+                            placeholder: Some("Archive password…".into()),
+                            default: None,
+                            password: true,
+                            allow_empty: false,
+                            ..Default::default()
+                        },
+                        InputCallback::ExtractMembersPassword {
+                            format,
+                            archive_path,
+                            dest_dir,
+                            members: vec![member_path],
+                            cut: false,
+                        },
+                    );
+                } else {
+                    self.start_file_extract_members(
+                        format,
+                        archive_path,
+                        dest_dir,
+                        vec![member_path],
+                        false,
+                        password.as_deref().map(String::as_str),
+                        archive_saved_query,
+                    );
+                }
+            }
+            (
+                ActiveFilePrompt::ExtractArchiveItem {
+                    format,
+                    archive_path,
+                    dest_dir,
+                    encrypted,
+                    password,
+                    archive_saved_query,
+                    ..
+                },
+                FilePromptAction::ExtractSubfolder | FilePromptAction::ExtractHere,
+            ) => {
+                self.archive_view.replace(None);
+                let target = if matches!(action, FilePromptAction::ExtractSubfolder) {
+                    ExtractTarget::Subfolder
+                } else {
+                    ExtractTarget::Here
+                };
+                if encrypted && password.is_none() {
+                    {
+                        let mut menu = self.menu.borrow_mut();
+                        menu.title.clear();
+                        menu.query = archive_saved_query;
+                    }
+                    self.open_input_prompt(
+                        config::InputPromptConfig {
+                            title: Some("Archive Password".into()),
+                            placeholder: Some("Archive password…".into()),
+                            default: None,
+                            password: true,
+                            allow_empty: false,
+                            ..Default::default()
+                        },
+                        InputCallback::ExtractArchivePassword {
+                            format,
+                            archive_path,
+                            dest_dir,
+                            target,
+                        },
+                    );
+                } else {
+                    self.start_file_extract(
+                        format,
+                        archive_path,
+                        dest_dir,
+                        target,
+                        password.as_deref().map(String::as_str),
+                        archive_saved_query,
+                    );
+                }
+            }
+            (
+                ActiveFilePrompt::ArchiveFormat {
+                    sources,
+                    dest_dir,
+                    saved_query,
+                },
+                FilePromptAction::ArchiveTarGz
+                | FilePromptAction::ArchiveZip
+                | FilePromptAction::ArchiveSevenZ,
+            ) => {
+                let format = match action {
+                    FilePromptAction::ArchiveTarGz => ArchiveFormat::TarGz,
+                    FilePromptAction::ArchiveZip => ArchiveFormat::Zip,
+                    _ => ArchiveFormat::SevenZ,
+                };
+                if format.supports_encryption() {
+                    self.open_file_prompt(ActiveFilePrompt::ArchiveEncryption {
+                        format,
+                        sources,
+                        dest_dir,
+                        saved_query,
+                    });
+                } else {
+                    {
+                        let mut menu = self.menu.borrow_mut();
+                        menu.title.clear();
+                        menu.query = saved_query;
+                    }
+                    self.open_input_prompt(
+                        config::InputPromptConfig {
+                            title: Some(format!("Archive Name ({})", format.extension())),
+                            placeholder: Some("Archive name…".into()),
+                            default: None,
+                            allow_empty: false,
+                            ..Default::default()
+                        },
+                        InputCallback::CreateArchive {
+                            format,
+                            sources,
+                            dest_dir,
+                            encrypted: false,
+                        },
+                    );
+                }
+            }
+            (
+                ActiveFilePrompt::ArchiveEncryption {
+                    format,
+                    sources,
+                    dest_dir,
+                    saved_query,
+                },
+                FilePromptAction::ArchiveNoEncryption | FilePromptAction::ArchiveEncrypt,
+            ) => {
+                let encrypted = matches!(action, FilePromptAction::ArchiveEncrypt);
+                {
+                    let mut menu = self.menu.borrow_mut();
+                    menu.title.clear();
+                    menu.query = saved_query;
+                }
+                self.open_input_prompt(
+                    config::InputPromptConfig {
+                        title: Some(format!("Archive Name ({})", format.extension())),
+                        placeholder: Some("Archive name…".into()),
+                        default: None,
+                        allow_empty: false,
+                        ..Default::default()
+                    },
+                    InputCallback::CreateArchive {
+                        format,
+                        sources,
+                        dest_dir,
+                        encrypted,
+                    },
+                );
             }
             (
                 ActiveFilePrompt::CreateEntryKind {
@@ -8809,6 +10102,18 @@ impl Picker {
         action: OpAction,
         saved_query: String,
     ) {
+        self.launch_file_op_with_secret(title, accent, prefer_bytes, action, None, saved_query);
+    }
+
+    fn launch_file_op_with_secret(
+        self: &Rc<Self>,
+        title: String,
+        accent: ring::Rgb,
+        prefer_bytes: bool,
+        action: OpAction,
+        secret: Option<&str>,
+        saved_query: String,
+    ) {
         if let Some(notice) = self.file_op_busy_notice() {
             self.restore_files_query(&saved_query);
             self.show_notice(notice);
@@ -8827,9 +10132,10 @@ impl Picker {
             notifier,
             action,
         };
-        match file_op_host::spawn_operation(&spec) {
+        match file_op_host::spawn_operation_with_secret(&spec, secret) {
             Ok(op) => {
                 self.file_selection.borrow_mut().clear();
+                self.archive_selection.replace(None);
                 let shows_bubble = op.shows_bubble();
                 self.file_op.replace(Some(op));
                 self.progress_view.set(false);
@@ -8905,6 +10211,102 @@ impl Picker {
                 delete: kind,
                 paths,
             },
+            saved_query,
+        );
+    }
+
+    fn start_file_archive(
+        self: &Rc<Self>,
+        format: ArchiveFormat,
+        sources: Vec<PathBuf>,
+        dest_path: PathBuf,
+        password: Option<&str>,
+        saved_query: String,
+    ) {
+        let count = sources.len();
+        let unit = if count == 1 { "item" } else { "items" };
+        let title = format!("Archiving {count} {unit}");
+        let accent = self.palette.get().accent_files;
+        self.launch_file_op_with_secret(
+            title,
+            accent,
+            true,
+            OpAction::Archive {
+                format,
+                sources,
+                dest_path,
+                encrypted: password.is_some(),
+            },
+            password,
+            saved_query,
+        );
+    }
+
+    fn start_file_extract(
+        self: &Rc<Self>,
+        format: ArchiveFormat,
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        target: ExtractTarget,
+        password: Option<&str>,
+        saved_query: String,
+    ) {
+        let name = archive_path
+            .file_name()
+            .unwrap_or(archive_path.as_os_str())
+            .to_string_lossy();
+        let title = format!("Extracting \"{name}\"");
+        let accent = self.palette.get().accent_files;
+        self.launch_file_op_with_secret(
+            title,
+            accent,
+            true,
+            OpAction::Extract {
+                format,
+                archive_path,
+                dest_dir,
+                target,
+                encrypted: password.is_some(),
+            },
+            password,
+            saved_query,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_file_extract_members(
+        self: &Rc<Self>,
+        format: ArchiveFormat,
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        members: Vec<String>,
+        cut: bool,
+        password: Option<&str>,
+        saved_query: String,
+    ) {
+        let count = members.len();
+        let unit = if count == 1 { "item" } else { "items" };
+        let verb = if cut { "Moving" } else { "Extracting" };
+        let title = format!("{verb} {count} {unit}");
+        let palette = self.palette.get();
+        let accent = if cut {
+            palette.accent_apps
+        } else {
+            palette.accent_wifi
+        };
+        self.launch_file_op_with_secret(
+            title,
+            accent,
+            true,
+            OpAction::ExtractMembers {
+                format,
+                archive_path,
+                dest_dir,
+                members,
+                cut,
+                encrypted: password.is_some(),
+            },
+            password,
             saved_query,
         );
     }
@@ -9074,6 +10476,44 @@ impl Picker {
         if secondary && !matches!(target, Target::File(_)) {
             return;
         }
+        if self.archive_view.borrow().is_some()
+            && let Target::File(ref file) = target
+        {
+            if secondary {
+                return;
+            }
+            if file.is_dir {
+                if let Some(view) = self.archive_view.borrow_mut().as_mut() {
+                    view.subdir = file.path.to_string_lossy().into_owned();
+                }
+                self.hover_position.set(None);
+                self.scroll.borrow_mut().reset();
+                self.motion.borrow_mut().kick_nav(1.0, self.animate.get());
+                self.menu.borrow_mut().query.clear();
+                self.set_input("");
+                self.filter();
+            } else {
+                let prompt = {
+                    let guard = self.archive_view.borrow();
+                    guard.as_ref().map(|view| ActiveFilePrompt::ExtractArchiveItem {
+                        format: view.format,
+                        archive_path: view.archive_path.clone(),
+                        dest_dir: view.dest_dir.clone(),
+                        folder_stem: view.folder_stem.clone(),
+                        encrypted: view.encrypted,
+                        password: view.password.clone(),
+                        member_path: file.path.to_string_lossy().into_owned(),
+                        member_label: file.label(),
+                        archive_saved_query: view.saved_query.clone(),
+                        saved_query: self.input.text().to_string(),
+                    })
+                };
+                if let Some(prompt) = prompt {
+                    self.open_file_prompt(prompt);
+                }
+            }
+            return;
+        }
         if let Target::File(ref file) = target
             && !secondary
             && file.is_dir
@@ -9091,6 +10531,14 @@ impl Picker {
             } else {
                 self.error("This folder's path cannot be entered as text".into());
             }
+            return;
+        }
+        if let Target::File(ref file) = target
+            && !secondary
+            && !file.is_dir
+            && archive::ArchiveFormat::from_path(&file.path).is_some()
+        {
+            self.handle_file_extract(file.clone());
             return;
         }
         self.launch_and_quit(|| match target {
@@ -11236,9 +12684,9 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                FilePromptAction::CancelDelete,
                 FilePromptAction::TrashDelete,
                 FilePromptAction::PermanentDelete,
+                FilePromptAction::CancelDelete,
             ]
         );
 
@@ -11253,9 +12701,9 @@ mod tests {
         assert_eq!(conflict_dir.title(), "\"folder\" already exists");
         let conflict_items = conflict_dir.items();
         assert_eq!(conflict_items.len(), 3);
-        assert_eq!(conflict_items[0].label(), "Cancel");
-        assert_eq!(conflict_items[1].label(), "Rename (keep both)");
-        assert_eq!(conflict_items[2].label(), "Merge / Overwrite");
+        assert_eq!(conflict_items[0].label(), "Rename (keep both)");
+        assert_eq!(conflict_items[1].label(), "Merge / Overwrite");
+        assert_eq!(conflict_items[2].label(), "Cancel");
 
         let conflict_file = ActiveFilePrompt::PasteConflict {
             kind: TransferKind::Move,
@@ -11269,7 +12717,7 @@ mod tests {
             saved_query: "/tmp/dst/".into(),
         };
         assert_eq!(conflict_file.title(), "2 items already exist");
-        assert_eq!(conflict_file.items()[2].label(), "Overwrite");
+        assert_eq!(conflict_file.items()[1].label(), "Overwrite");
 
         let create_kind = ActiveFilePrompt::CreateEntryKind {
             dir: PathBuf::from("/tmp/dst"),
@@ -11295,6 +12743,184 @@ mod tests {
                 FilePromptAction::CancelCreate,
             ]
         );
+
+        let archive_one = ActiveFilePrompt::ArchiveFormat {
+            sources: vec![PathBuf::from("/tmp/dst/notes.txt")],
+            dest_dir: PathBuf::from("/tmp/dst"),
+            saved_query: "/tmp/dst/".into(),
+        };
+        assert_eq!(archive_one.title(), "Archive \"notes.txt\"");
+        assert_eq!(archive_one.saved_query(), "/tmp/dst/");
+
+        let archive_many = ActiveFilePrompt::ArchiveFormat {
+            sources: vec![
+                PathBuf::from("/tmp/dst/a.txt"),
+                PathBuf::from("/tmp/dst/b.txt"),
+            ],
+            dest_dir: PathBuf::from("/tmp/dst"),
+            saved_query: "/tmp/dst/".into(),
+        };
+        assert_eq!(archive_many.title(), "Archive 2 items");
+        let archive_items = archive_many.items();
+        assert_eq!(archive_items.len(), 4);
+        assert_eq!(archive_items[0].label(), "tar.gz");
+        assert_eq!(archive_items[1].label(), "zip");
+        assert_eq!(archive_items[2].label(), "7z");
+        assert_eq!(archive_items[3].label(), "Cancel");
+        let archive_actions: Vec<FilePromptAction> = archive_items
+            .iter()
+            .map(|t| match t {
+                Target::FilePrompt(p) => p.action,
+                _ => panic!("expected FilePrompt target"),
+            })
+            .collect();
+        assert_eq!(
+            archive_actions,
+            vec![
+                FilePromptAction::ArchiveTarGz,
+                FilePromptAction::ArchiveZip,
+                FilePromptAction::ArchiveSevenZ,
+                FilePromptAction::CancelArchive,
+            ]
+        );
+
+        let enc_zip = ActiveFilePrompt::ArchiveEncryption {
+            format: ArchiveFormat::Zip,
+            sources: vec![PathBuf::from("/tmp/dst/notes.txt")],
+            dest_dir: PathBuf::from("/tmp/dst"),
+            saved_query: "/tmp/dst/".into(),
+        };
+        assert_eq!(enc_zip.title(), "Encrypt Archive (.zip)?");
+        assert_eq!(enc_zip.saved_query(), "/tmp/dst/");
+
+        let enc_7z = ActiveFilePrompt::ArchiveEncryption {
+            format: ArchiveFormat::SevenZ,
+            sources: vec![PathBuf::from("/tmp/dst/notes.txt")],
+            dest_dir: PathBuf::from("/tmp/dst"),
+            saved_query: "/tmp/dst/".into(),
+        };
+        assert_eq!(enc_7z.title(), "Encrypt Archive (.7z)?");
+        let enc_items = enc_7z.items();
+        assert_eq!(enc_items.len(), 3);
+        assert_eq!(enc_items[0].label(), "No Encryption");
+        assert_eq!(enc_items[1].label(), "Encrypt with Password");
+        assert_eq!(enc_items[2].label(), "Cancel");
+        let enc_actions: Vec<FilePromptAction> = enc_items
+            .iter()
+            .map(|t| match t {
+                Target::FilePrompt(p) => p.action,
+                _ => panic!("expected FilePrompt target"),
+            })
+            .collect();
+        assert_eq!(
+            enc_actions,
+            vec![
+                FilePromptAction::ArchiveNoEncryption,
+                FilePromptAction::ArchiveEncrypt,
+                FilePromptAction::CancelArchiveEncryption,
+            ]
+        );
+
+        let extract_prompt = ActiveFilePrompt::ExtractArchive {
+            format: ArchiveFormat::Zip,
+            file: files::FileEntry {
+                path: PathBuf::from("/tmp/dst/backup.zip"),
+                is_dir: false,
+                is_home: false,
+                completion: None,
+            },
+            dest_dir: PathBuf::from("/tmp/dst"),
+            folder_stem: "backup".into(),
+            encrypted: true,
+            encrypted_headers: false,
+            saved_query: "/tmp/dst/".into(),
+        };
+        assert_eq!(extract_prompt.title(), "Extract \"backup.zip\"");
+        assert!(extract_prompt.idle_message().contains("Password-protected"));
+        let ext_items = extract_prompt.items();
+        assert_eq!(ext_items.len(), 4);
+        assert_eq!(ext_items[0].label(), "Extract to \"backup/\"");
+        assert_eq!(ext_items[1].label(), "Extract Here");
+        assert_eq!(ext_items[2].label(), "Open");
+        assert_eq!(ext_items[3].label(), "Cancel");
+
+        let item_prompt = ActiveFilePrompt::ExtractArchiveItem {
+            format: ArchiveFormat::Zip,
+            archive_path: PathBuf::from("/tmp/dst/backup.zip"),
+            dest_dir: PathBuf::from("/tmp/dst"),
+            folder_stem: "backup".into(),
+            encrypted: false,
+            password: None,
+            member_path: "docs/notes.txt".into(),
+            member_label: "notes.txt".into(),
+            archive_saved_query: "/tmp/dst/".into(),
+            saved_query: String::new(),
+        };
+        assert_eq!(item_prompt.title(), "Extract \"notes.txt\"?");
+        let item_choices = item_prompt.items();
+        assert_eq!(item_choices.len(), 4);
+        assert_eq!(item_choices[0].label(), "Extract \"notes.txt\"");
+        assert_eq!(item_choices[1].label(), "Extract Archive to \"backup/\"");
+        assert_eq!(item_choices[2].label(), "Extract Archive Here");
+        assert_eq!(item_choices[3].label(), "Cancel");
+    }
+
+    #[test]
+    fn archive_password_transition_enables_masking_and_clears_secret() {
+        let mut prompt = ActiveInputPrompt {
+            title: "Archive Name (.zip)".into(),
+            placeholder: "Archive name…".into(),
+            text: "backup".into(),
+            error: None,
+            password: false,
+            reveal_password: false,
+            allow_empty: false,
+            selected_button: Some(0),
+            pressed_button: None,
+            saved_query: "/tmp/".into(),
+            color: None,
+            callback: InputCallback::CreateArchive {
+                format: ArchiveFormat::Zip,
+                sources: vec![PathBuf::from("/tmp/a.txt")],
+                dest_dir: PathBuf::from("/tmp"),
+                encrypted: true,
+            },
+        };
+        prompt.transition_to_archive_password(
+            ArchiveFormat::Zip,
+            vec![PathBuf::from("/tmp/a.txt")],
+            PathBuf::from("/tmp/backup.zip"),
+        );
+        assert_eq!(prompt.title, "Archive Password");
+        assert_eq!(prompt.placeholder, "Archive password…");
+        assert!(prompt.text.is_empty());
+        assert!(prompt.password);
+        assert!(!prompt.reveal_password);
+        assert!(!prompt.allow_empty);
+        assert!(matches!(
+            prompt.callback,
+            InputCallback::CreateArchivePassword {
+                format: ArchiveFormat::Zip,
+                ..
+            }
+        ));
+
+        let dummy_pw = "archive-secret-123";
+        prompt.text = dummy_pw.into();
+        prompt.reveal_password = true;
+        let snap = sanitize_input_snapshot(prompt.to_input_state(
+            dummy_pw.chars().count(),
+            None,
+            true,
+            (1.0, 0.62, 0.28),
+        ));
+        assert_eq!(snap.text, "•".repeat(dummy_pw.chars().count()));
+        assert!(!snap.reveal_password);
+        assert!(!snap.text.contains(dummy_pw));
+
+        prompt.clear_sensitive();
+        assert!(prompt.text.is_empty());
+        assert!(!prompt.reveal_password);
     }
 
     #[test]
@@ -11397,7 +13023,7 @@ mod tests {
     }
 
     #[test]
-    fn notification_prompt_asks_are_you_sure_with_cancel_first() {
+    fn notification_prompt_asks_are_you_sure_with_cancel_second() {
         let prompt = ActiveNotificationPrompt {
             ids: vec![1, 2, 3],
             saved_query: "discord".into(),
@@ -11406,10 +13032,10 @@ mod tests {
         assert_eq!(prompt.idle_message(), "Delete 3 notifications?");
         let items = prompt.items();
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].label(), "Cancel");
-        assert_eq!(items[1].label(), "Delete 3 notifications");
+        assert_eq!(items[0].label(), "Delete 3 notifications");
+        assert_eq!(items[1].label(), "Cancel");
         match (&items[0], &items[1]) {
-            (Target::NotificationPrompt(cancel), Target::NotificationPrompt(confirm)) => {
+            (Target::NotificationPrompt(confirm), Target::NotificationPrompt(cancel)) => {
                 assert_eq!(cancel.action, NotificationPromptAction::CancelDelete);
                 assert_eq!(confirm.action, NotificationPromptAction::ConfirmDelete);
             }
@@ -11418,7 +13044,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_batch_prompt_puts_cancel_before_counted_delete_action() {
+    fn clipboard_batch_prompt_puts_counted_delete_action_before_cancel() {
         let prompt = ActiveClipboardPrompt {
             edit: ClipboardEdit::Delete(vec!["17".into(), "42".into()]),
             saved_query: "search".into(),
@@ -11429,8 +13055,8 @@ mod tests {
         assert!(matches!(
             choices.as_slice(),
             [
-                Target::Clipboard(ClipboardEntry::CancelDelete),
-                Target::Clipboard(ClipboardEntry::ConfirmDelete { label })
+                Target::Clipboard(ClipboardEntry::ConfirmDelete { label }),
+                Target::Clipboard(ClipboardEntry::CancelDelete)
             ] if label == "Delete 2 entries"
         ));
         assert!(

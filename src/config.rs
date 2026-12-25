@@ -356,6 +356,7 @@ pub struct KeybindsConfig {
     pub file_clear_selection: KeyList,
     pub file_mark_delete: KeyList,
     pub file_delete: KeyList,
+    pub file_archive: KeyList,
     pub file_new: KeyList,
     pub rename: KeyList,
     pub favorite: KeyList,
@@ -390,6 +391,7 @@ impl Default for KeybindsConfig {
             file_clear_selection: KeyList::of(&["Ctrl+q"]),
             file_mark_delete: KeyList::of(&["Ctrl+Delete"]),
             file_delete: KeyList::of(&["Delete"]),
+            file_archive: KeyList::of(&["Ctrl+z"]),
             file_new: KeyList::of(&["Ctrl+n"]),
             rename: KeyList::of(&["Ctrl+r"]),
             favorite: KeyList::of(&["Ctrl+f"]),
@@ -446,6 +448,7 @@ impl KeybindsConfig {
                 "keybinds.file_mark_delete",
             )?,
             file_delete: compile_key_list(&self.file_delete.0, "keybinds.file_delete")?,
+            file_archive: compile_key_list(&self.file_archive.0, "keybinds.file_archive")?,
             file_new: compile_key_list(&self.file_new.0, "keybinds.file_new")?,
             rename: compile_key_list(&self.rename.0, "keybinds.rename")?,
             favorite: compile_key_list(&self.favorite.0, "keybinds.favorite")?,
@@ -531,6 +534,7 @@ pub struct CompiledKeybinds {
     pub file_clear_selection: KeyBinding,
     pub file_mark_delete: KeyBinding,
     pub file_delete: KeyBinding,
+    pub file_archive: KeyBinding,
     pub file_new: KeyBinding,
     pub rename: KeyBinding,
     pub favorite: KeyBinding,
@@ -2422,6 +2426,16 @@ mod tests {
             !compiled
                 .file_delete
                 .matches_parts(key::Delete, Mod::CONTROL_MASK)
+        );
+        assert!(
+            compiled
+                .file_archive
+                .matches_parts(key::z, Mod::CONTROL_MASK)
+        );
+        assert!(
+            compiled
+                .file_archive
+                .matches_parts(key::Z, Mod::CONTROL_MASK)
         );
         assert!(compiled.file_new.matches_parts(key::n, Mod::CONTROL_MASK));
         assert!(compiled.file_new.matches_parts(key::N, Mod::CONTROL_MASK));

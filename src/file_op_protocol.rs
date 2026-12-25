@@ -1,6 +1,7 @@
 //! Shared on-disk and Unix-socket protocol between the ReCircles UI and
 //! detached background file-operation worker processes.
 
+use crate::archive::{ArchiveFormat, ExtractTarget};
 use crate::file_ops::{
     ConflictPolicy, DeleteKind, OpOutcome, OpPhase, ProgressSnapshot, TransferKind,
 };
@@ -49,6 +50,31 @@ pub enum OpAction {
         delete: DeleteKind,
         paths: Vec<PathBuf>,
     },
+    Archive {
+        format: ArchiveFormat,
+        sources: Vec<PathBuf>,
+        dest_path: PathBuf,
+        #[serde(default)]
+        encrypted: bool,
+    },
+    Extract {
+        format: ArchiveFormat,
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        target: ExtractTarget,
+        #[serde(default)]
+        encrypted: bool,
+    },
+    ExtractMembers {
+        format: ArchiveFormat,
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        members: Vec<String>,
+        #[serde(default)]
+        cut: bool,
+        #[serde(default)]
+        encrypted: bool,
+    },
 }
 
 impl OpAction {
@@ -70,6 +96,10 @@ impl OpAction {
                 delete: DeleteKind::Permanent,
                 ..
             } => ("Deleted", ""),
+            Self::Archive { .. } => ("Archived", ""),
+            Self::Extract { .. } => ("Extracted", ""),
+            Self::ExtractMembers { cut: true, .. } => ("Moved", ""),
+            Self::ExtractMembers { cut: false, .. } => ("Extracted", ""),
         }
     }
 
@@ -84,9 +114,34 @@ impl OpAction {
                 err.to_owned()
             };
         }
-        let (verb, suffix) = self.verb_and_suffix();
         let n = outcome.completed;
         let unit = if n == 1 { "item" } else { "items" };
+        if let Self::Archive { dest_path, .. } = self {
+            let name = dest_path
+                .file_name()
+                .unwrap_or(dest_path.as_os_str())
+                .to_string_lossy();
+            return format!("Archived {n} {unit} to {name}");
+        }
+        if let Self::Extract { archive_path, .. } = self {
+            let name = archive_path
+                .file_name()
+                .unwrap_or(archive_path.as_os_str())
+                .to_string_lossy();
+            return format!("Extracted {n} {unit} from {name}");
+        }
+        if let Self::ExtractMembers {
+            archive_path, cut, ..
+        } = self
+        {
+            let name = archive_path
+                .file_name()
+                .unwrap_or(archive_path.as_os_str())
+                .to_string_lossy();
+            let verb = if *cut { "Moved" } else { "Extracted" };
+            return format!("{verb} {n} {unit} from {name}");
+        }
+        let (verb, suffix) = self.verb_and_suffix();
         format!("{verb} {n} {unit}{suffix}")
     }
 }
@@ -512,6 +567,12 @@ mod tests {
             delete: DeleteKind::Permanent,
             paths: vec![],
         };
+        let archive = OpAction::Archive {
+            format: ArchiveFormat::TarGz,
+            sources: vec![],
+            dest_path: PathBuf::from("/tmp/backup.tar.gz"),
+            encrypted: false,
+        };
 
         assert_eq!(
             copy.format_outcome_summary(&OpOutcome {
@@ -547,6 +608,20 @@ mod tests {
                 ..Default::default()
             }),
             "Deleted 1 item"
+        );
+        assert_eq!(
+            archive.format_outcome_summary(&OpOutcome {
+                completed: 3,
+                ..Default::default()
+            }),
+            "Archived 3 items to backup.tar.gz"
+        );
+        assert_eq!(
+            archive.format_outcome_summary(&OpOutcome {
+                completed: 1,
+                ..Default::default()
+            }),
+            "Archived 1 item to backup.tar.gz"
         );
         assert_eq!(
             copy.format_outcome_summary(&OpOutcome {

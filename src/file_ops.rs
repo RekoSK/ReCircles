@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 /// Maximum parallel worker threads for file copy / delete pools.
 /// Caps thread count at NVMe saturation point without thrashing spinning disks.
-const MAX_WORKERS: usize = 8;
+pub(crate) const MAX_WORKERS: usize = 8;
 
 /// Chunk size for in-kernel `copy_file_range` calls (4 MiB):
 /// large enough for peak throughput, small enough for responsive progress & cancellation.
@@ -90,8 +90,21 @@ impl OpProgress {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    fn set_phase(&self, phase: OpPhase) {
+    pub(crate) fn set_phase(&self, phase: OpPhase) {
         self.phase.store(phase as u8, Ordering::Release);
+    }
+
+    pub(crate) fn set_totals(&self, total_bytes: u64, total_items: u64) {
+        self.total_bytes.store(total_bytes, Ordering::Relaxed);
+        self.total_items.store(total_items, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_done_bytes(&self, bytes: u64) {
+        self.done_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_done_items(&self, items: u64) {
+        self.done_items.fetch_add(items, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> ProgressSnapshot {
@@ -182,7 +195,7 @@ pub struct OpOutcome {
 }
 
 impl OpOutcome {
-    fn record_err(&mut self, err: String) {
+    pub(crate) fn record_err(&mut self, err: String) {
         if self.first_error.is_none() {
             self.first_error = Some(err);
         }
@@ -315,7 +328,7 @@ pub fn unique_copy_path(
     unreachable!()
 }
 
-fn split_file_stem_ext(name: &str) -> (&str, &str) {
+pub(crate) fn split_file_stem_ext(name: &str) -> (&str, &str) {
     // Dotfiles like `.gitignore` or `.bashrc` keep the leading dot in the stem.
     if let Some(dot) = name.rfind('.')
         && dot > 0
