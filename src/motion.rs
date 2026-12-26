@@ -5,7 +5,7 @@ use crate::island_morph::MorphRect;
 use crate::ring::{FileMark, Item};
 use reko_lib::lens::{Edges, Lift};
 use reko_lib::motion::{ease, Spring};
-use reko_lib::snake_progress::SnakeMotion;
+use reko_lib::silk_progress::{SilkFlow, SilkMotion};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 pub struct Face {
@@ -796,8 +796,9 @@ pub struct Motion {
     staging_animated: bool,
     mark_phase: f64,
     progress_active: bool,
-    progress_animate: bool,
-    snake: SnakeMotion,
+    /// Keeps the progress bar flat and still for high contrast.
+    pub plain_progress: bool,
+    silk: SilkMotion,
     windowed: bool,
     query_bar: Spring,
     favorites: Spring,
@@ -915,8 +916,8 @@ impl Default for Motion {
             staging_animated: false,
             mark_phase: 0.0,
             progress_active: false,
-            progress_animate: false,
-            snake: SnakeMotion::default(),
+            plain_progress: false,
+            silk: SilkMotion::default(),
             windowed: false,
             query_bar: Spring::at(0.0),
             favorites: Spring::at(0.0),
@@ -1259,25 +1260,28 @@ impl Motion {
         self.mark_phase
     }
 
+    pub fn with_plain_progress(plain_progress: bool) -> Self {
+        Self {
+            plain_progress,
+            ..Self::default()
+        }
+    }
+
     pub fn set_progress(&mut self, active: bool, fraction: Option<f64>, animate: bool) -> bool {
         if !active {
             self.progress_active = false;
-            self.progress_animate = false;
-            self.snake = SnakeMotion::default();
+            self.silk = SilkMotion::default();
             return false;
         }
         self.progress_active = true;
-        self.progress_animate = animate;
-        self.snake.retarget(fraction, animate);
+        let flow = SilkFlow::in_progress(fraction, animate, self.plain_progress);
+        self.silk.retarget(fraction, flow, animate);
         animate
     }
 
-    pub fn progress_visual(&self) -> f64 {
-        self.snake.progress().unwrap_or(0.0)
-    }
-
-    pub fn progress_phase(&self) -> f64 {
-        self.snake.phase()
+    /// The progress bar's fill and ribbons, or the swell of an unknown total.
+    pub fn progress_silk(&self) -> SilkMotion {
+        self.silk
     }
 
     fn update_ring_to_box(&mut self, items: Vec<Item>, selected: Option<usize>, animate: bool) -> bool {
@@ -1667,8 +1671,7 @@ impl Motion {
             moving = true;
         }
         if self.progress_active {
-            let dt_clamped = dt.min(0.05);
-            moving |= self.snake.advance(dt_clamped, self.progress_animate);
+            moving |= self.silk.advance(dt.min(0.05));
         }
         let box_active = self.box_mix.value > 0.001;
         self.slots
@@ -2220,42 +2223,47 @@ mod tests {
     #[test]
     fn progress_bar_tracks_scanning_and_determinate_fractions_smoothly() {
         let mut motion = Motion::default();
-        // Inactive progress never advances the snake phase.
         assert!(!motion.advance(0.1));
-        assert_eq!(motion.progress_phase(), 0.0);
 
+        // Scanning has no fraction yet, but it keeps moving.
         assert!(motion.set_progress(true, None, true));
-        assert!(motion.advance(0.05));
-        let phase_after_scan = motion.progress_phase();
-        assert!(phase_after_scan > 0.0);
-        assert_eq!(motion.progress_visual(), 0.0);
+        assert!((0..240).all(|_| motion.advance(1.0 / 60.0)));
+        assert_eq!(motion.progress_silk().progress(), None);
 
-        // Initial determinate target snaps, then subsequent jumps spring smoothly to the goal.
+        // The first fraction shows up in place, and later jumps glide to the goal.
         assert!(motion.set_progress(true, Some(0.20), true));
-        assert!((motion.progress_visual() - 0.20).abs() < 1e-6);
-        assert!(motion.set_progress(true, Some(0.75), true));
-        assert!(motion.advance(0.05));
-        let mid = motion.progress_visual();
-        assert!(mid > 0.20 && mid < 0.75);
+        assert_eq!(motion.progress_silk().progress(), Some(0.20));
         for _ in 0..60 {
             motion.advance(1.0 / 60.0);
         }
-        assert!((motion.progress_visual() - 0.75).abs() < 0.01);
-        assert_ne!(motion.progress_phase(), phase_after_scan);
+        assert!(motion.set_progress(true, Some(0.75), true));
+        assert!(motion.advance(0.05));
+        let mid = motion.progress_silk().progress().unwrap();
+        assert!(mid > 0.20 && mid < 0.75);
+        for _ in 0..120 {
+            assert!(motion.advance(1.0 / 60.0));
+        }
+        assert!((motion.progress_silk().progress().unwrap() - 0.75).abs() < 0.01);
 
-        // Reduced motion snaps directly and holds phase without continuous ticking.
-        let frozen_phase = motion.progress_phase();
-        assert!(!motion.set_progress(true, Some(0.95), false));
-        assert!((motion.progress_visual() - 0.95).abs() < 1e-6);
-        assert!(!motion.advance(0.05));
-        assert_eq!(motion.progress_phase(), frozen_phase);
+        // High contrast folds the ribbons away once the total is known.
+        motion.plain_progress = true;
+        motion.set_progress(true, Some(0.75), true);
+        assert!((0..240).any(|_| !motion.advance(1.0 / 60.0)));
+        motion.set_progress(true, None, true);
+        assert!((0..240).all(|_| motion.advance(1.0 / 60.0)));
+        motion.plain_progress = false;
 
-        // Clearing progress resets visual fill and stops phase advancement.
+        // Reduced motion snaps and needs no frames, with or without a fraction.
+        for fraction in [Some(0.95), None] {
+            assert!(!motion.set_progress(true, fraction, false));
+            assert_eq!(motion.progress_silk().progress(), fraction);
+            assert!(!motion.advance(0.05));
+        }
+
+        // Clearing progress resets the bar.
         assert!(!motion.set_progress(false, None, true));
-        assert_eq!(motion.progress_visual(), 0.0);
-        assert_eq!(motion.progress_phase(), 0.0);
+        assert_eq!(motion.progress_silk().progress(), None);
         assert!(!motion.advance(0.05));
-        assert_eq!(motion.progress_phase(), 0.0);
     }
 
     #[test]

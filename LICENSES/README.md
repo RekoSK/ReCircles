@@ -2,7 +2,7 @@
 
 [Cargo.txt](Cargo.txt) indexes the direct and transitive Rust packages for x86-64 and AArch64 GNU/Linux. Each entry gives the version, upstream license expression, and references to the full notices below the index. The inventory includes build dependencies and optional features.
 
-The [Rust standard library notices](Rust-standard-library.html) come from the [toolchain used for this snapshot](Rust-version.txt). The MIT notice for [ReLib 2.0.0 at commit `264ac6315c55076b27840f5f0798aa854e848910`](https://github.com/RekoSK/ReLib/commit/264ac6315c55076b27840f5f0798aa854e848910) included in the executable is indexed under `reko-lib` in Cargo.txt.
+The [Rust standard library notices](Rust-standard-library.html) come from the [toolchain used for this snapshot](Rust-version.txt). The MIT notice for [ReLib 2.1.0 at commit `07c375a4bc5d4c85bdf213d8a3c4f91196887d7c`](https://github.com/RekoSK/ReLib/commit/07c375a4bc5d4c85bdf213d8a3c4f91196887d7c) included in the executable is indexed under `reko-lib` in Cargo.txt.
 
 ## Native libraries
 
@@ -16,8 +16,8 @@ GNU/Linux builds also use glibc and the GCC runtime supplied by the operating sy
 
 Ship the top-level LICENSE and this entire LICENSES directory with each binary. When offering a binary for download, offer its complete corresponding source alongside it at no additional charge. Include the application sources and assets, Cargo.lock, the non-system dependency sources, and the scripts and patches needed to build and install that version. [GPL version 3, sections 1 and 6(d)](https://spdx.org/licenses/GPL-3.0-only.html)
 
-Cargo.toml and Cargo.lock pin `reko-lib` 2.0.0 directly to [ReLib commit `264ac6315c55076b27840f5f0798aa854e848910`](https://github.com/RekoSK/ReLib/commit/264ac6315c55076b27840f5f0798aa854e848910), so Cargo fetches the exact revision from GitHub without a local sibling checkout. For an offline or self-contained source distribution, include the corresponding source for that ReLib revision along with the other non-system Cargo dependencies, and check that it builds independently with `cargo build --release --locked`.
+Cargo.toml and Cargo.lock pin `reko-lib` 2.1.0 directly to [ReLib commit `07c375a4bc5d4c85bdf213d8a3c4f91196887d7c`](https://github.com/RekoSK/ReLib/commit/07c375a4bc5d4c85bdf213d8a3c4f91196887d7c), so Cargo fetches the exact revision from GitHub without a local sibling checkout. For an offline or self-contained source distribution, include the corresponding source for that ReLib revision along with the other non-system Cargo dependencies, and check that it builds independently with `cargo build --release --locked`.
 
-Refresh the Rust notices with the release toolchain using [update-notices.py at that ReLib commit](https://github.com/RekoSK/ReLib/blob/264ac6315c55076b27840f5f0798aa854e848910/tools/update-notices.py) (run `python3 /path/to/update-notices.py .` from this project). Review new dependencies for embedded notices. If the package bundles shared libraries or links them statically, include the notices and corresponding source or relinking materials required for that build.
+Refresh the Rust notices with the release toolchain using [update-notices.py at that ReLib commit](https://github.com/RekoSK/ReLib/blob/07c375a4bc5d4c85bdf213d8a3c4f91196887d7c/tools/update-notices.py) (run `python3 /path/to/update-notices.py .` from this project). Review new dependencies for embedded notices. If the package bundles shared libraries or links them statically, include the notices and corresponding source or relinking materials required for that build.
 
 [Download the sources and rebuild the release packages](SOURCE.md).

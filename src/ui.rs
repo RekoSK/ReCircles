@@ -2138,7 +2138,7 @@ impl Picker {
             pending_file_drag: RefCell::new(None),
             active_file_drag: RefCell::new(None),
             drag_overlay_hidden: Cell::new(false),
-            motion: RefCell::new(Motion::default()),
+            motion: RefCell::new(Motion::with_plain_progress(flags.high_contrast)),
             loading_accent: Cell::new(None),
             scroll: RefCell::new(ScrollPager::default()),
             thumb_grab: Cell::new(None),
@@ -2823,6 +2823,7 @@ impl Picker {
         self.animation_3d.set(flags.animation_3d);
         let visual_changed = self.high_contrast.replace(flags.high_contrast) != flags.high_contrast
             || self.solid.replace(flags.solid) != flags.solid;
+        self.motion.borrow_mut().plain_progress = flags.high_contrast;
         self.translucency.set(flags.translucency);
         self.blur_enabled.set(flags.blur_enabled);
         let scale_changed = (self.ui_scale.replace(flags.ui_scale) - flags.ui_scale).abs() > 1e-4;
@@ -4508,9 +4509,7 @@ impl Picker {
                 let motion_borrow = p.motion.borrow();
                 let file_op_info = if shows_progress_ui {
                     p.file_op.borrow().as_ref().map(|op| {
-                        let (raw_frac, raw_label, percent) = op.progress_display();
-                        let frac = raw_frac.map(|_| motion_borrow.progress_visual());
-                        let phase = motion_borrow.progress_phase();
+                        let (_, raw_label, percent) = op.progress_display();
                         let cancelling = op.is_cancelling();
                         let label = if cancelling {
                             "Cancelling…".to_owned()
@@ -4524,7 +4523,7 @@ impl Picker {
                         } else {
                             "Esc or click outside to close".to_owned()
                         };
-                        (op.title.clone(), op.accent, frac, phase, label, percent, status)
+                        (op.title.clone(), op.accent, label, percent, status)
                     })
                 } else {
                     None
@@ -4588,7 +4587,7 @@ impl Picker {
                         field.label()
                     )
                 } else if progress_view
-                    && let Some((_, _, _, _, _, _, ref op_status)) = file_op_info
+                    && let Some((_, _, _, _, ref op_status)) = file_op_info
                 {
                     op_status.clone()
                 } else if let Some(status) = p.foreground_loading.get() {
@@ -4680,10 +4679,9 @@ impl Picker {
                             label: label.as_str(),
                         }),
                     progress: file_op_info.as_ref().map(
-                        |(op_title, accent, fraction, phase, label, percent, _)| ring::ProgressBar {
+                        |(op_title, accent, label, percent, _)| ring::ProgressBar {
                             title: op_title.as_str(),
-                            fraction: *fraction,
-                            phase: *phase,
+                            silk: motion_borrow.progress_silk(),
                             label: label.as_str(),
                             percent: percent.as_str(),
                             accent: *accent,

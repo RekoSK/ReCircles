@@ -1712,21 +1712,7 @@ fn draw_inline_progress_bar(
             0.98,
         )?;
     }
-    let expansion = 0.45;
-    SnakeBar {
-        x,
-        center_y: y + 16.0,
-        width: bar_w,
-        progress: pb.fraction,
-        expansion,
-        wave: SnakeWave::new(expansion, 1.0, pb.fraction, bar_w),
-        phase: pb.phase,
-        accent: pb.accent,
-        track: p.divider,
-        high_contrast,
-        opacity: 1.0,
-    }
-    .draw(cr)
+    progress_bar((x, y + 16.0, bar_w, 6.0), pb.accent, p, high_contrast, 1.0).draw(cr, &pb.silk)
 }
 
 pub fn draw(
@@ -5100,8 +5086,7 @@ mod tests {
             staging_badge: None,
             progress: Some(ProgressBar {
                 title: "Copying",
-                fraction: Some(0.5),
-                phase: 0.0,
+                silk: SilkMotion::at(0.5),
                 label: "",
                 percent: "50%",
                 accent: palette.accent_files,
@@ -5138,8 +5123,7 @@ mod tests {
         ) -> ProgressBar<'a> {
             ProgressBar {
                 title: "Copying 5 items",
-                fraction: Some(motion.progress_visual()),
-                phase: motion.progress_phase(),
+                silk: motion.progress_silk(),
                 label: "640 MB / 1.2 GB",
                 percent: "53%",
                 accent,

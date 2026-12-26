@@ -119,10 +119,8 @@ pub struct StagingBadge<'a> {
 pub struct ProgressBar<'a> {
     /// Operation title (e.g. `"Copying 3 items"`). Shown inside the compact bubble.
     pub title: &'a str,
-    /// `Some(0.0..=1.0)` when total work is known, `None` during initial scanning.
-    pub fraction: Option<f64>,
-    /// Snake wave phase in radians (`0..TAU`).
-    pub phase: f64,
+    /// Fill and ribbons of the bar, or the swell of an unknown total while scanning.
+    pub silk: SilkMotion,
     /// Left progress label (e.g. `"1.4 GB / 3.2 GB"` or `"12 / 40 items"`).
     pub label: &'a str,
     /// Right percentage label (e.g. `"44%"`).
@@ -148,7 +146,7 @@ pub struct Item {
 }
 
 pub use reko_lib::appearance::{Material, Palette, Rgb, lerp_rgb};
-use reko_lib::snake_progress::{SnakeBar, SnakeWave};
+use reko_lib::silk_progress::{SilkBar, SilkMotion};
 use reko_lib::lens::{self, Bead, Glass, Outline, SOFT_GLOSS};
 use reko_lib::wayland_blur::rounded_rect_region;
 
@@ -3518,6 +3516,27 @@ pub(crate) fn bubble_abs_rect(
     (x, y, w, h)
 }
 
+/// A progress bar in the shared silk style, at an x, middle y, width and height.
+fn progress_bar(
+    (x, center_y, width, height): (f64, f64, f64, f64),
+    accent: Rgb,
+    palette: &Palette,
+    high_contrast: bool,
+    opacity: f64,
+) -> SilkBar {
+    SilkBar {
+        x,
+        center_y,
+        width,
+        height,
+        accent,
+        accent_opacity: 0.94,
+        track: palette.divider,
+        track_opacity: if high_contrast { 0.34 } else { 0.16 },
+        opacity,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_progress_capsule(
     cr: &Context,
@@ -3700,7 +3719,7 @@ pub(crate) fn draw_progress_capsule(
         }
         top + 38.0
     } else {
-        // 3D in-ring capsule: label + percent on top row, snake wave underneath.
+        // 3D in-ring capsule: label + percent on top row, progress bar underneath.
         let text_y = top + 12.5;
         let pct_w = if pb.percent.is_empty() {
             0.0
@@ -3765,22 +3784,16 @@ pub(crate) fn draw_progress_capsule(
         top + 28.0
     };
 
-    // Shared ReLib wavy snake progress bar.
-    let expansion = if show_title { 0.18 } else { 0.35 };
-    SnakeBar {
-        x: inner_left,
-        center_y: bar_cy,
-        width: inner_w,
-        progress: pb.fraction,
-        expansion,
-        wave: SnakeWave::new(expansion, 1.0, pb.fraction, inner_w),
-        phase: pb.phase,
-        accent: pb.accent,
-        track: palette.divider,
-        high_contrast: view.high_contrast,
-        opacity: alpha,
-    }
-    .draw(cr)?;
+    // The bubble has three rows, so its bar gets a little less room.
+    let height = if show_title { 5.0 } else { 5.5 };
+    progress_bar(
+        (inner_left, bar_cy, inner_w, height),
+        pb.accent,
+        palette,
+        view.high_contrast,
+        alpha,
+    )
+    .draw(cr, &pb.silk)?;
 
     if with_shadow
         && material.uses_compositor_blur()
@@ -6268,8 +6281,7 @@ mod tests {
                         } else {
                             "Deleting 100 items"
                         },
-                        fraction: frac.map(|_| lmotion.progress_visual()),
-                        phase: lmotion.progress_phase(),
+                        silk: lmotion.progress_silk(),
                         label,
                         percent: pct,
                         accent: palette.accent_files,
@@ -6849,8 +6861,7 @@ mod tests {
                     staging_badge: None,
                     progress: Some(ProgressBar {
                         title: "Copying 3 items",
-                        fraction: Some(motion.progress_visual()),
-                        phase: motion.progress_phase(),
+                        silk: motion.progress_silk(),
                         label: "1.4 GB / 3.2 GB",
                         percent: "45%",
                         accent: palette.accent_wifi,
