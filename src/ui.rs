@@ -2380,10 +2380,15 @@ impl Picker {
     fn viewport_size(&self) -> (f64, f64) {
         let w = self.area.allocated_width();
         let h = self.area.allocated_height();
-        if w > 1 && h > 1 {
+        let mon = self.monitor.geometry();
+        let sized = if self.windowed.get() {
+            w > 1 && h > 1
+        } else {
+            covers_screen((w, h), (mon.width(), mon.height()))
+        };
+        if sized {
             (f64::from(w), f64::from(h))
         } else {
-            let mon = self.monitor.geometry();
             (
                 f64::from(mon.width().max(320)),
                 f64::from(mon.height().max(320)),
@@ -2600,6 +2605,11 @@ impl Picker {
         // Release the single-instance lock so future radial launcher invocations
         // do not close this independent floating window.
         self.instance_guard.borrow_mut().take();
+        // Release the ReIsland morph handoff so ReIsland restores its pill
+        // immediately instead of staying hidden while this floating window is open.
+        if let Some(morph) = self.island_morph.as_ref() {
+            morph.channel.borrow_mut().disconnect();
+        }
         self.pending_file_drag.replace(None);
         self.thumb_grab.set(None);
         self.color_drag.set(None);
@@ -4442,7 +4452,11 @@ impl Picker {
                 }
                 return glib::Propagation::Stop;
             }
-            if p.drag_overlay_hidden.get() {
+            let mon = p.monitor.geometry();
+            let size = (p.area.allocated_width(), p.area.allocated_height());
+            let placeholder =
+                !p.windowed.get() && !covers_screen(size, (mon.width(), mon.height()));
+            if placeholder || p.drag_overlay_hidden.get() {
                 p.clear_blur_effect();
                 p.painted_bounds.set(None);
                 return glib::Propagation::Stop;
@@ -12164,6 +12178,12 @@ fn number_key(event: &gdk::EventKey) -> Option<usize> {
     }
 }
 
+/// Whether the overlay has the size of its screen yet. GTK starts it at 200 × 200 and shows it
+/// like that for a frame. Laying the ring out in there would throw the glass at the left edge.
+fn covers_screen(area: (i32, i32), screen: (i32, i32)) -> bool {
+    area.0 > screen.0 / 2 && area.1 > screen.1 / 2
+}
+
 const MAX_TICK_DT: f64 = 1.0 / 30.0;
 
 fn tick_dt(
@@ -12537,6 +12557,15 @@ mod tests {
         assert_eq!(active.current_circle_config().unwrap().diameter(), 400.0);
         assert!(active.pop_submenu());
         assert_eq!(active.current_layout(), config::MenuLayout::Ring);
+    }
+
+    #[test]
+    fn placeholder_size_of_a_new_overlay_is_not_laid_out() {
+        assert!(!covers_screen((1, 1), (1920, 1080)));
+        assert!(!covers_screen((200, 200), (1920, 1080)));
+        assert!(covers_screen((1920, 1080), (1920, 1080)));
+        // Fractional scaling can round the two differently.
+        assert!(covers_screen((1535, 863), (1536, 864)));
     }
 
     #[test]

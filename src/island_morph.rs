@@ -138,6 +138,14 @@ impl IslandMorphChannel {
         })
     }
 
+    /// Drop the IPC connection early (for example when detaching into a floating
+    /// window) so ReIsland stops waiting for a reverse morph and restores its pill.
+    pub fn disconnect(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     /// Tell ReIsland that ReCircles has mapped its overlay at the exact island rect
     /// and ReIsland should become invisible immediately.
     pub fn notify_hide(&mut self) {
@@ -250,6 +258,35 @@ mod tests {
         let pill = ch.request_closing().expect("pill reply");
         assert!((pill.cx - 960.0).abs() < 1e-6);
         assert!((pill.width - 88.0).abs() < 1e-6);
+        ch.notify_reveal_and_wait();
+
+        server.join().expect("server thread finished");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn disconnect_closes_socket_immediately_for_reisland_recovery() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!(
+            "recircles-morph-disconnect-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind test unix socket");
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept client");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).expect("read until eof");
+            assert_eq!(buf, b"hide\n");
+        });
+
+        let mut ch = IslandMorphChannel::connect(&path).expect("connect test socket");
+        ch.notify_hide();
+        ch.disconnect();
+        assert!(ch.request_closing().is_none());
         ch.notify_reveal_and_wait();
 
         server.join().expect("server thread finished");
