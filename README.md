@@ -27,7 +27,7 @@ In the Files menu, **Ctrl+Alt+C** copies the full path of the folder you are bro
 
 ## Documentation
 
-The [ReCircles documentation](https://docs.rekosk.dev/recircles) explains how to configure the app and create your own themes and menus.
+The [ReCircles documentation](https://docs.rekosk.dev/rekosystem/recircles) explains how to configure the app and create your own themes and menus.
 
 ## License
 
