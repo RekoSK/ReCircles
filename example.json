@@ -139,7 +139,7 @@
       "size": 420,
       "align": "left",
       "spacing": 9,
-      "text": "## Scrollable Content\n\nUse the **scroll wheel**, **Up/Down**, or drag the *curved arc scrollbar* on the right edge.\n\n> Native Cairo & Pango glass — zero webview overhead.\n\n- [x] **Ring → Circle** iris morph\n- [x] **Grid → Circle** corner morph\n- [x] Inline `code`, ~~strike~~, and [links](https://recircles.rekosk.dev)\n- [ ] Customize with your own `on_open` script\n\n1. Press `Tab` to focus buttons\n2. Press `1–9` for direct shortcuts\n3. Press `Esc` to morph back\n\n| Action | Key |\n| :--- | ---: |\n| Scroll | `Up / Down` |\n| Page | `PgUp / PgDn` |\n| Focus | `Tab` |\n| Back | `Esc` |\n\n```json\n{\n  \"layout\": \"circle\",\n  \"size\": 420\n}\n```",
+      "text": "## Scrollable Content\n\nUse the **scroll wheel**, **Up/Down**, or drag the *curved arc scrollbar* on the right edge.\n\n> Native Cairo & Pango glass — zero webview overhead.\n\n- [x] **Ring → Circle** iris morph\n- [x] **Grid → Circle** corner morph\n- [x] Inline `code`, ~~strike~~, and [links](https://github.com/RekoSK/ReCircles)\n- [ ] Customize with your own `on_open` script\n\n1. Press `Tab` to focus buttons\n2. Press `1–9` for direct shortcuts\n3. Press `Esc` to morph back\n\n| Action | Key |\n| :--- | ---: |\n| Scroll | `Up / Down` |\n| Page | `PgUp / PgDn` |\n| Focus | `Tab` |\n| Back | `Esc` |\n\n```json\n{\n  \"layout\": \"circle\",\n  \"size\": 420\n}\n```",
       "blocks": [
         { "type": "divider" },
         {

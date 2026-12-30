@@ -42,7 +42,7 @@ Maintainer: Andrej "Reko" Revák <169574784+RekoSK@users.noreply.github.com>
 Installed-Size: $(du -sk "$pkg/usr" | cut -f1)
 Depends: libatk1.0-0t64, libc6 (>= 2.39), libcairo2, libgcc-s1, libgdk-pixbuf-2.0-0, libglib2.0-0t64, libgtk-3-0t64 (>= 3.24), libgtk-layer-shell0 (>= 0.6.0), libpango-1.0-0, libpangocairo-1.0-0, libwayland-client0
 Suggests: network-manager, bluez, cliphist, wl-clipboard, unzip | libarchive-tools
-Homepage: https://recircles.rekosk.dev
+Homepage: https://github.com/RekoSK/ReCircles
 Description: radial file picker and application launcher for Wayland
  Open a ring at the pointer to browse files, launch apps or switch windows.
  The ring also provides custom menus, clipboard history, notifications,
